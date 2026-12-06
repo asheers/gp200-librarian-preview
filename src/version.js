@@ -2,4 +2,4 @@
 export const APP_NAME = "GP200 Librarian";
 export const APP_VERSION = "0.14.0";
 // Stamped by tools/build-site.js with TEST or LIVE and the source commit. DEV = an unbuilt local copy.
-export const BUILD = Object.freeze({"channel":"TEST","commit":"26bca55"});
+export const BUILD = Object.freeze({"channel":"TEST","commit":"3e04722"});
