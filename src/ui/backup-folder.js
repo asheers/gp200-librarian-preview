@@ -45,9 +45,9 @@ export async function renewPermission(dir) {
  * Save dialog will come. `dir` is the chosen folder or null; `permission` is folderPermission(dir).
  */
 export function beforeImageDestination(dir, permission) {
-  if (!dir) return "Before-image: a Save dialog opens after you confirm. Nothing is written until the file is saved.";
-  if (permission === "granted") return `Before-image: saved automatically to the folder ${dir.name}, with no Save dialog. Confirming starts the write.`;
-  return `Before-image: saved to the folder ${dir.name} if the browser allows it; otherwise a Save dialog opens. Nothing is written until the file is saved.`;
+  if (!dir) return "Automatic backup: after you confirm, a Save dialog asks where to save the changed slots. Nothing is written until it is saved.";
+  if (permission === "granted") return `Automatic backup: the changed slots are saved first to the folder ${dir.name}, with no Save dialog. Confirming starts the write.`;
+  return `Automatic backup: the changed slots are saved first to the folder ${dir.name} if the browser allows it; otherwise a Save dialog opens. Nothing is written until it is saved.`;
 }
 
 async function exists(dir, name) {

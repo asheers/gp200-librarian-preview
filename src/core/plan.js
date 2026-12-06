@@ -46,6 +46,7 @@
 
 import { buildWriteImage, expectedAfterWrite, slotFieldMismatches } from "./copy.js";
 import { canonicalDefault, classifyDefault } from "./defaults.js";
+import { assignmentsNaming, blockHeaderOk, blockModel, blockOn, blockRefusal, bytesModel, modelText, roleOf, roleWord, withBlocks } from "./layout.js";
 import { contentKey } from "./match.js";
 import { encodeName, quoteName as quoted, validateName, withName } from "./names.js";
 import { displayName, irNamDependencies } from "./patch.js";
@@ -54,22 +55,27 @@ import { EXPECTED_DUMP_LEN } from "./sysex.js";
 import { classifyDumpDiff } from "./volatile.js";
 import { WRITABLE_SLOTS } from "./write-guard.js";
 
-export const PLAN_KINDS = Object.freeze(["copy", "move", "swap", "bank-copy", "bank-move", "bank-swap", "rename", "clear"]);
+export const PLAN_KINDS = Object.freeze(["copy", "move", "swap", "bank-copy", "bank-move", "bank-swap", "rename", "clear", "block-apply"]);
+/**
+ * Kinds that change a patch in its own slot and keep it the same patch (Rename; Phase 4's block apply).
+ * Its content key changes by design, but nothing is lost, so the by-content survival tracking
+ * (trackPatches) is bypassed for them, here and in undo.js and recovery.js.
+ */
+export const SAME_PATCH_KINDS = Object.freeze(["rename", "block-apply"]);
 /** Seconds per write step, including its reads (design 3.6, CLI pacing measured in W1). */
 export const SECONDS_PER_WRITE = 2.5;
 
 // Correction (2026-10-25): this used to promise "and you can Undo afterwards" before Undo was
 // wired to these operations at all (S3.2 slice 4 built it). Kept precise about the real, narrow
 // scope -- single-level, most-recent-only (src/core/undo.js) -- rather than overclaiming again.
-export const SAFEGUARD_LINE = "A backup of the changed slots is saved first, and you can Undo it afterwards " +
-  "(only the most recent operation can be undone, and only while nothing else has touched its slots since).";
+export const SAFEGUARD_LINE = "Undo is available afterwards for the most recent operation only, and only while nothing else has " +
+  "touched its slots.";
 /** Decision 5 (2026-10-19): the one-tab lock cannot see other programs, browsers or addresses. */
-export const OTHER_EDITORS_LINE = "Close other MIDI editors (Valeton's editor, GP200 Studio) and any other Librarian window while writing: " +
-  "they are not locked out.";
+export const OTHER_EDITORS_LINE = "Close other MIDI editors (Valeton's editor, GP200 Studio) and other Librarian windows first: they are not locked out.";
 /** 0.13.0: the app shows the note holding this as a warning block, not a plain line. */
 export const UNSAVED_EDITS_WARNING = "Switching can discard unsaved edits on the pedal, even if you then cancel: save any you want to keep first.";
 /** 0.13.0: what the pedal does after the confirmation (capture.js), then during the writes. */
-export const switchLine = (lastLabel) => `After you confirm, the pedal switches patches to read each slot exactly, and it ends on ${lastLabel}. ${UNSAVED_EDITS_WARNING}`;
+export const switchLine = (lastLabel) => `After you confirm, the pedal switches patches and ends on ${lastLabel}. ${UNSAVED_EDITS_WARNING}`;
 
 export class PlanError extends Error {
   /** @param {string} code @param {string} message @param {object} [detail] */
@@ -159,6 +165,20 @@ function targetsFor(op, info) {
         throw new PlanError(e.code ?? "bad-name", e.message);
       }
       targets.push({ slot, renameTo: op.name });
+      return { targets, sources: [slot], dests: [slot] };
+    }
+    case "block-apply": {
+      // Phase 4: a block template's blocks written over one patch, in its own slot (like Rename).
+      const slot = op.slot;
+      if (!isSlot(slot)) throw new PlanError("bad-slot", `slot ${slot} does not exist (slots are 1-A to 64-D)`);
+      const blocks = op.template?.blocks;
+      if (!Array.isArray(blocks) || !blocks.length) throw new PlanError("bad-template", "the template holds no blocks");
+      for (const b of blocks) {
+        const why = blockRefusal(b);
+        if (why) throw new PlanError("bad-template", `Template ${quoted(op.template.name ?? "")}: ${why}. Nothing was written.`);
+      }
+      if (new Set(blocks.map((b) => b.block)).size !== blocks.length) throw new PlanError("bad-template", "the template names a block twice");
+      targets.push({ slot, applyBlocks: blocks });
       return { targets, sources: [slot], dests: [slot] };
     }
     case "clear": {
@@ -280,6 +300,8 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
   }
   for (const s of inputSlots) info(s); // every input read and slot-checked
 
+  if (kind === "block-apply") checkBlockApply(op, info(op.slot).dump, op.slot);
+
   if (kind === "swap" && !Array.isArray(op.a)) {
     if (identicalPatch(info(op.a).dump, info(op.b).dump, op.b)) {
       throw new PlanError("nothing-to-do", `${label(op.a)} and ${label(op.b)} hold the same patch; swapping them would change nothing`);
@@ -291,22 +313,28 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
     const before = info(t.slot).dump;
     const content = t.clear ? canonicalDefault(t.slot)
       : t.renameTo !== undefined ? withName(before, encodeName(t.renameTo))
-        : info(t.from).dump;
+        : t.applyBlocks ? withBlocks(before, t.applyBlocks)
+          : info(t.from).dump;
+    const inPlace = t.clear || t.renameTo !== undefined || !!t.applyBlocks;
     const expected = expectedAfterWrite(content, t.slot, before);
     return {
       slot: t.slot,
-      from: t.clear || t.renameTo !== undefined ? null : t.from,
-      transform: t.clear ? "default" : t.renameTo !== undefined ? "rename" : "identity",
+      from: inPlace ? null : t.from,
+      transform: t.clear ? "default" : t.renameTo !== undefined ? "rename" : t.applyBlocks ? "blocks" : "identity",
       content, image: buildWriteImage(content, t.slot), expected, expectBefore: before,
       noop: classifyDumpDiff(before, expected).contentIdentical,
       why: t.clear ? (kind === "clear" ? `clear ${label(t.slot)}` : `clear ${label(t.slot)} (moved away)`)
         : t.renameTo !== undefined ? `rename ${label(t.slot)} to ${quoted(t.renameTo)}`
-          : `${label(t.from)} → ${label(t.slot)}`,
+          : t.applyBlocks ? `apply template ${quoted(op.template.name ?? "")} to ${label(t.slot)} (${t.applyBlocks.map((b) => roleOf(b.block)).join(" + ")})`
+            : `${label(t.from)} → ${label(t.slot)}`,
     };
   });
   const dropped = steps.filter((s) => s.noop).map((s) => s.slot);
   steps = steps.filter((s) => !s.noop);
   for (const s of steps) delete s.noop;
+  if (!steps.length && kind === "block-apply") {
+    throw new PlanError("nothing-to-do", `${label(op.slot)} already has exactly these settings, so there is nothing to change`);
+  }
   if (!steps.length) {
     throw new PlanError("nothing-to-do", "every slot already holds what this operation would write; nothing to write " +
       "(and a write that changes nothing could not be verified)");
@@ -318,10 +346,10 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
   }
 
   const ordered = orderSteps(steps, (s) => info(s).unused);
-  // Rename changes the content key of its own slot (the name is part of it), but nothing is
-  // lost: it is the same patch, under a new name. The generic by-content survival tracking
-  // would otherwise see it as "replaced". trackPatches is for identity-preserving moves.
-  const survival = kind === "rename" ? { replaced: [], held: [] } : trackPatches(ordered, inputSlots, (s) => info(s).unused, (s) => info(s).dump);
+  // Rename and block apply change the content key of their own slot, but nothing is lost: it is
+  // the same patch, with a new name or new block settings. The generic by-content survival
+  // tracking would otherwise see it as "replaced". trackPatches is for identity-preserving moves.
+  const survival = SAME_PATCH_KINDS.includes(kind) ? { replaced: [], held: [] } : trackPatches(ordered, inputSlots, (s) => info(s).unused, (s) => info(s).dump);
 
   const plan = {
     kind, requested: op.kind, createdAt: now().toISOString(), zone: [...zone],
@@ -337,16 +365,55 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
     held: survival.held,
     estimateSeconds: ordered.length * SECONDS_PER_WRITE,
   };
+  if (kind === "block-apply") plan.template = blockApplyFacts(op, info(op.slot).dump);
   checkOrdering(plan);
   if (log) {
     log.info(`Plan (${plan.kind}): ${historyTitle(plan)}; ${plan.steps.length} write(s)` +
       (dropped.length ? `, ${dropped.length} unchanged slot(s) skipped (${dropped.map(label).join(", ")})` : ""));
+    if (plan.template) log.info(`  template blocks: ${blockApplyTechnical(plan.template)}`);
     for (const s of plan.steps) {
       log.debug(`  step ${s.index + 1}: ${s.why}` + (s.dependsOn.length ? ` (after step ${s.dependsOn.map((i) => i + 1).join(", ")})` : "") +
         (s.heldUntil.length ? ` — ${label(s.slot)}'s original is held in the backup until step ${s.heldUntil.map((i) => i + 1).join(", ")}` : ""));
     }
   }
   return plan;
+}
+
+/**
+ * Phase 4 refusals for a block apply, on the destination's reads (after the capture, its true bytes):
+ * every template block's header must be the usual one, and, for each block whose MODEL changes, no
+ * control assignment may name that block (its parameter index would point into another model; the
+ * read-back could not verify it). Each block is checked on its own; one refusal refuses the whole apply.
+ */
+function checkBlockApply(op, dump, slot) {
+  for (const b of op.template.blocks) {
+    const role = roleOf(b.block);
+    if (!blockHeaderOk(dump, b.block)) {
+      throw new PlanError("block-layout", `${label(slot)}'s ${roleWord(role)} is not stored the way the Librarian expects, so it is left ` +
+        "alone. Nothing was written.", { block: b.block, technical: `block ${b.block} (${role}) header is not 14 00 44 00 ${b.block} · 0F 00` });
+    }
+    if (bytesModel(b.bytes) === blockModel(dump, b.block)) continue;
+    const named = assignmentsNaming(dump, b.block);
+    if (named.length) {
+      const what = roleWord(role);
+      throw new PlanError("assignment", `Cannot apply: an existing control on ${label(slot)} adjusts ${/^[aeiou]/.test(what) ? "an" : "a"} ${what} parameter. Changing the ` +
+        `effect model could invalidate that assignment. Remove the assignment on the pedal or choose a template using the same ` +
+        `effect model. Nothing was written.`,
+      { block: b.block, records: named.map((r) => r.name),
+        technical: `${named.map((r) => r.name).join(", ")} name block ${b.block} (${role}); model ${modelText(blockModel(dump, b.block))} → ${modelText(bytesModel(b.bytes))}` });
+    }
+  }
+}
+
+/** Per block: now and after (model codes, on/off), for the preview and the log. */
+function blockApplyFacts(op, dump) {
+  return {
+    name: op.template.name ?? "", id: op.template.id ?? null,
+    blocks: op.template.blocks.map((b) => ({
+      block: b.block, role: roleOf(b.block), on: blockOn(dump, b.block),
+      modelNow: blockModel(dump, b.block), modelAfter: bytesModel(b.bytes),
+    })),
+  };
 }
 
 /** Same patch content in two slots, ignoring their own slot fields and stamp. */
@@ -417,8 +484,8 @@ export function simulatePlan(plan, upTo = plan.steps.length) {
   return out;
 }
 
-const VERB = { copy: "Copy", move: "Move", swap: "Swap", "bank-copy": "Copy", "bank-move": "Move", "bank-swap": "Swap", rename: "Rename", clear: "Clear" };
-const PAST = { copy: "Copied", move: "Moved", swap: "Swapped", "bank-copy": "Copied", "bank-move": "Moved", "bank-swap": "Swapped", rename: "Renamed", clear: "Cleared" };
+const VERB = { copy: "Copy", move: "Move", swap: "Swap", "bank-copy": "Copy", "bank-move": "Move", "bank-swap": "Swap", rename: "Rename", clear: "Clear", "block-apply": "Apply" };
+const PAST = { copy: "Copied", move: "Moved", swap: "Swapped", "bank-copy": "Copied", "bank-move": "Moved", "bank-swap": "Swapped", rename: "Renamed", clear: "Cleared", "block-apply": "Applied" };
 const ARROW = (kind) => (kind.endsWith("swap") ? "⇄" : "→");
 const bankOfSlot = (s) => Math.floor(s / 4) + 1;
 
@@ -427,6 +494,7 @@ export function historyTitle(plan) {
   if (plan.titles?.history) return plan.titles.history; // a recovery plan names itself (recovery.js)
   if (plan.kind === "rename") return `${PAST.rename} ${label(plan.dests[0])} to ${quoted(plan.steps[0].name)}`;
   if (plan.kind === "clear") return `${PAST.clear} ${label(plan.dests[0])}`;
+  if (plan.kind === "block-apply") return `${PAST["block-apply"]} template ${quoted(plan.template.name)} to ${label(plan.dests[0])}`;
   if (plan.kind.startsWith("bank-")) {
     return `${PAST[plan.kind]} bank ${bankOfSlot(plan.sources[0])} ${ARROW(plan.kind)} bank ${bankOfSlot(plan.dests[0])}`;
   }
@@ -438,6 +506,7 @@ export function actionTitle(plan) {
   if (plan.titles?.action) return plan.titles.action;
   if (plan.kind === "rename") return `${VERB.rename} ${label(plan.dests[0])} to ${quoted(plan.steps[0].name)}`;
   if (plan.kind === "clear") return `${VERB.clear} ${label(plan.dests[0])}`;
+  if (plan.kind === "block-apply") return `${VERB["block-apply"]} template ${quoted(plan.template.name)} to ${label(plan.dests[0])}`;
   if (plan.kind.startsWith("bank-")) {
     return `${VERB[plan.kind]} bank ${bankOfSlot(plan.sources[0])} ${ARROW(plan.kind)} bank ${bankOfSlot(plan.dests[0])}`;
   }
@@ -459,7 +528,7 @@ export function previewPlan(plan) {
     const st = writtenBy.get(slot);
     if (!st) return show(inp.get(slot).unused, inp.get(slot).name);
     if (st.transform === "default") return "(empty)";
-    if (st.transform === "rename") return st.name;
+    if (st.transform === "rename" || st.transform === "blocks") return st.name;
     const origin = inp.get(st.from);
     return show(origin.unused, origin.name);
   };
@@ -474,7 +543,9 @@ export function previewPlan(plan) {
     else if (!changes) note = "unchanged";
     // 0.12.0: with several patches, where each one comes from (names alone may repeat, and sources may be scattered).
     const from = (plan.kind === "copy" || plan.kind === "move") && plan.sources.length > 1 ? writtenBy.get(slot)?.from : null;
-    return { slot, label: label(slot), now, after: afterOf(slot), origin: Number.isInteger(from) ? label(from) : null, changes, note };
+    // Phase 4: a template apply keeps the patch (and its name): say what it gets, not "overwritten with" itself.
+    const gets = plan.kind === "block-apply" && changes ? `will have its ${plan.template.blocks.map((b) => roleWord(b.role)).join(" and ")} settings replaced with the template's` : null;
+    return { slot, label: label(slot), now, after: afterOf(slot), origin: Number.isInteger(from) ? label(from) : null, changes, note, ...(gets ? { gets } : {}) };
   });
 
   const s0 = plan.sources[0];
@@ -483,6 +554,8 @@ export function previewPlan(plan) {
   let headline;
   if (plan.kind === "clear") {
     headline = `Clear ${n0} from ${label(d0)}?`;
+  } else if (plan.kind === "block-apply") {
+    headline = `Apply template ${quoted(plan.template.name)} to ${label(d0)} ${quoted(n0)}?`;
   } else if (plan.kind === "rename") {
     headline = `Rename ${label(d0)} from ${quoted(n0)} to ${quoted(plan.steps[0].name)}?`;
   } else if (plan.kind.startsWith("bank-")) {
@@ -506,6 +579,7 @@ export function previewPlan(plan) {
   if (plan.kind === "rename") {
     notes.push("Only the name changes. Every other byte of the patch — effects, settings, IR/NAM references — stays exactly as it is now.");
   }
+  if (plan.kind === "block-apply") notes.push(...blockApplyNotes(plan.template, label(d0)));
   if (plan.kind === "clear") {
     notes.push(`${label(d0)} gets the built-in default patch ("It's GP-200") and shows as unused. The patch is kept only in the backup saved first.`);
   }
@@ -537,10 +611,35 @@ export function previewPlan(plan) {
 
   return {
     headline, rows, tickBox, notes, details,
+    // Phase 4: a template apply keeps the patch and its name; a Now → After name table would only repeat it.
+    ...(plan.kind === "block-apply" ? { hideTable: true } : {}),
     // A real patch would be lost by a single Copy or Move: the confirmation also offers Swap (brief 3.4).
     swapInstead: lost.length > 0 && (plan.kind === "copy" || plan.kind === "move") && plan.sources.length === 1,
     confirmLabel: VERB[plan.kind],
   };
+}
+
+/** The block apply's own preview lines, in plain words: what changes in each effect, and what stays as it is. */
+export function blockApplyNotes(t, slotLabel) {
+  // Final polish: the written line already says what is replaced; one line per effect only when it is switched off.
+  const notes = [`All other settings on ${slotLabel} stay unchanged: the name, the other effects, the effect order, ` +
+    "which effects are on or off, and the control assignments."];
+  for (const b of t.blocks) if (!b.on) notes.push(`The ${roleWord(b.role)} is switched off on ${slotLabel} and stays off.`);
+  const roles = t.blocks.map((b) => b.role);
+  if (roles.includes("AMP") && !roles.includes("CAB")) {
+    notes.push(`Amp only: ${slotLabel} keeps its own cabinet (the pedal's Auto Pair CAB is not used).`);
+  }
+  for (const b of t.blocks) {
+    if (b.role === "AMP" && b.modelNow >>> 24 === 0x0f) notes.push(`${slotLabel}'s SnapTone (NAM) amp is replaced; the capture itself stays on the pedal.`);
+    if (b.role === "CAB" && b.modelNow >>> 16 === 0x0a10) notes.push(`${slotLabel}'s User IR cabinet is replaced; the IR itself stays on the pedal.`);
+  }
+  if (roles.includes("MOD")) notes.push(`If the MOD effect is synced to tempo, it follows ${slotLabel}'s tempo.`);
+  return notes;
+}
+
+/** The model codes behind a block apply, for the log (diagnostics; the preview shows none). */
+export function blockApplyTechnical(t) {
+  return t.blocks.map((b) => `${b.role} (block ${b.block}) ${modelText(b.modelNow)} → ${modelText(b.modelAfter)}, ${b.on ? "on" : "off"}`).join("; ");
 }
 
 /** The preview as plain text (log, tests, and the dialog's fallback), e.g. "  36-A   80s Chorus   →   (empty)". */
@@ -548,13 +647,13 @@ export function formatPreview(p) {
   const w1 = Math.max(4, ...p.rows.map((r) => r.now.length));
   const afterText = (r) => (r.origin ? `${r.after} (from ${r.origin})` : r.after);
   const w2 = Math.max(5, ...p.rows.map((r) => afterText(r).length));
-  const lines = [p.headline, "", `        ${"Now".padEnd(w1)}     ${"After".padEnd(w2)}`];
-  for (const r of p.rows) {
+  const lines = [p.headline, "", ...(p.hideTable ? [] : [`        ${"Now".padEnd(w1)}     ${"After".padEnd(w2)}`])];
+  for (const r of p.hideTable ? [] : p.rows) {
     lines.push(`  ${r.label.padEnd(4)}  ${r.now.padEnd(w1)}  →  ${afterText(r).padEnd(w2)}${r.note ? `   ${r.note}` : ""}`.trimEnd());
   }
   // 0.12.0: past a bank Move's 8 rows the sentence only repeats them; the rows name every slot.
   const written = p.rows.length > 8 ? `This writes ${p.rows.filter((r) => r.changes).length} slots, each listed above.` : writtenSlotsLine(p.rows);
-  lines.push("", ...(written ? [written] : []), ...p.notes);
+  lines.push(...(p.hideTable ? [] : [""]), ...(written ? [written] : []), ...p.notes);
   if (p.tickBox) lines.push("", `[ ] ${p.tickBox}`);
   return lines.join("\n");
 }
@@ -566,6 +665,7 @@ export function formatPreview(p) {
 export function writtenSlotsLine(rows) {
   const parts = rows.filter((r) => r.changes).map((r) => {
     const now = r.now === "(empty)" ? "(empty)" : quoted(r.now);
+    if (r.gets) return `${r.label} ${now} ${r.gets}`;
     if (r.after === "(empty)") return `${r.label} ${now} will be cleared (left empty)`;
     if (r.now === "(empty)") return `${r.label} (empty) will receive ${quoted(r.after)}`;
     return `${r.label} ${now} will be overwritten with ${quoted(r.after)}`;

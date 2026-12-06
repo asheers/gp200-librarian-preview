@@ -55,7 +55,7 @@ import { isOperationRecord, operationKey } from "./operations.js";
 import { checkOperation } from "./recovery.js";
 import { quoteName as quoted } from "./names.js";
 import { displayName, irNamDependencies } from "./patch.js";
-import { checkOrdering, OTHER_EDITORS_LINE, SECONDS_PER_WRITE, switchLine, trackPatches } from "./plan.js";
+import { checkOrdering, OTHER_EDITORS_LINE, SAME_PATCH_KINDS, SECONDS_PER_WRITE, switchLine, trackPatches } from "./plan.js";
 import { slotToDisplayLabel } from "./slots.js";
 import { EXPECTED_DUMP_LEN } from "./sysex.js";
 import { WRITABLE_SLOTS } from "./write-guard.js";
@@ -149,9 +149,9 @@ export function buildUndoPlan(record, check, { zone = WRITABLE_SLOTS, now = () =
   }
   const inputSlots = inputs.map((i) => i.slot);
   const unusedAt = (s) => classifyDefault(readOf(s), s).unused;
-  // Rename changes its own slot's content key (the name is part of it); undoing it is not a
-  // loss, just the same patch under its old name again (plan.js buildPlan has the same bypass).
-  const survival = record.op === "rename" ? { replaced: [], held: [] } : trackPatches(chosen, inputSlots, unusedAt, readOf);
+  // Rename and block apply change its own slot's content key (the name and blocks are part of it); undoing it is not a
+  // loss, just the same patch under its old name or settings again (plan.js buildPlan has the same bypass).
+  const survival = SAME_PATCH_KINDS.includes(record.op) ? { replaced: [], held: [] } : trackPatches(chosen, inputSlots, unusedAt, readOf);
   const written = new Set(chosen.map((s) => s.slot));
   const action = record.action ?? record.title ?? "this operation";
   const plan = {

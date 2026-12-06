@@ -209,9 +209,9 @@ export function recoverySummary(record) {
   for (const h of heldOffPedal) {
     // Decision 4 (2026-10-19): the record alone cannot say where the patch is now; Check and recover reads the slots.
     lines.push(`"${h.name}" (from ${h.label}) may no longer be in the affected slots; it is kept in this operation's record and its ` +
-      "before-image file. Check and recover will look.");
+      "backup file. Check and recover will look.");
   }
-  lines.push("Nothing has been changed since. The original patches are kept in this record and in the before-image file.");
+  lines.push("Nothing has been changed since. The original patches are kept in this record and in the backup file.");
   return {
     id: record.id ?? null, legacy: !!record.legacy, headline, action, damaged: false, state: record.state ?? null,
     createdAt: record.createdAt ?? null, stopReason: record.stopReason?.message ?? null,

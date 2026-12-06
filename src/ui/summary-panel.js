@@ -25,6 +25,8 @@ const PRIMARY = Object.freeze({
   "swap-with": { what: "Exchange places with another slot", icon: ["M4 8h15l-4-4", "M20 16H5l4 4"] },
   rename: { what: "Change only the name", icon: ["M4 20h4L19 9l-4-4L4 16z", "M13 7l4 4"] },
 });
+/** Phase 4: Apply template… sits below the grid, above Clear…: it changes this patch's amp, cabinet or MOD in place. */
+const APPLY = Object.freeze({ what: "Replace the amp, cabinet or MOD with a saved template", icon: ["M4 6h16v12H4z", "M8 10h8", "M8 14h5"] });
 /** 0.11.0: Clear… sits on its own below the grid, marked as the destructive one. */
 const CLEAR = Object.freeze({ what: "Reset this slot to the factory default", icon: ["M5 7h14", "M10 7V4h4v3", "M7 7l1 13h8l1-13"] });
 
@@ -94,13 +96,19 @@ export function renderSummary(root, s, actions, onAction, onGroup = () => {}, { 
     for (const a of primary) grid.append(actButton(a, "act", PRIMARY[a.id]));
     root.append(grid);
   }
+  const apply = shown.find((a) => a.id === "apply-template");
+  if (apply) {
+    const row = el("div", "sum-actions sum-apply");
+    row.append(actButton(apply, "act", APPLY));
+    root.append(row);
+  }
   const clear = shown.find((a) => a.id === "clear");
   if (clear) {
     const row = el("div", "sum-actions sum-clear");
     row.append(actButton(clear, "act act-clear", CLEAR));
     root.append(row);
   }
-  const rest = shown.filter((a) => !PRIMARY[a.id] && a.id !== "clear");
+  const rest = shown.filter((a) => !PRIMARY[a.id] && a.id !== "clear" && a.id !== "apply-template");
   if (rest.length) {
     const list = el("div", "sum-more");
     for (const a of rest) {

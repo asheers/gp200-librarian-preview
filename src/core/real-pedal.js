@@ -4,7 +4,8 @@
 // Swap, and the single-level Undo of exactly such an operation. 0.8.0 adds
 // Rename of one patch in its own slot. 0.10.0 adds bank Copy, Move and Swap
 // (all four positions) and their Undo; 0.11.0 Clear of one patch. 0.12.0 (approved 2026-11-05) adds Copy and Move
-// of up to 16 selected patches, wherever they are, to consecutive slots; Swap of several stays demo-only. This narrows what the app
+// of up to 16 selected patches, wherever they are, to consecutive slots; Swap of several stays demo-only. Phase 4 (approved
+// 2026-12-05, not yet run on hardware: W1-W3) adds applying a block template to one patch, in its own slot. This narrows what the app
 // asks for; the planner (zone), the write guard and its
 // per-operation permit still check on their own. No DOM code.
 //
@@ -15,7 +16,7 @@ import { MAX_SELECTED_PATCHES } from "./selection.js";
 import { isWritableSlot } from "./write-guard.js";
 
 /** Patch-menu actions the real pedal may use (actions.js). */
-export const REAL_PEDAL_ACTIONS = Object.freeze(["copy-to", "move-to", "swap-with", "rename", "clear"]);
+export const REAL_PEDAL_ACTIONS = Object.freeze(["copy-to", "move-to", "swap-with", "rename", "clear", "apply-template"]);
 
 const slotOk = (s) => Number.isInteger(s) && isWritableSlot(s);
 const bankOk = (b) => Number.isInteger(b) && b >= 1 && b <= 64 && bankSlots(b).every(slotOk);
@@ -35,10 +36,10 @@ export function realPedalSourcesOk(id, sources) {
  * May the real pedal run this planner operation? {kind: "copy"|"move", from: [up to 16 slots], to} (0.12.0),
  * or {kind: "swap", a: [s], b} between two different writable slots; or {kind: "rename", slot} (0.8.0);
  * or {kind: "bank-copy"|"bank-move"|"bank-swap", fromBank, toBank} between two different banks (0.10.0);
- * or {kind: "clear", slot} (0.11.0).
+ * or {kind: "clear", slot} (0.11.0); or {kind: "block-apply", slot, template} (Phase 4).
  */
 export function realPedalAllows(op) {
-  if (op?.kind === "rename" || op?.kind === "clear") return slotOk(op.slot);
+  if (op?.kind === "rename" || op?.kind === "clear" || op?.kind === "block-apply") return slotOk(op.slot);
   if (["bank-copy", "bank-move", "bank-swap"].includes(op?.kind)) return bankOk(op.fromBank) && bankOk(op.toBank) && op.fromBank !== op.toBank;
   if (op?.kind === "swap") return Array.isArray(op.a) && op.a.length === 1 && slotOk(op.a[0]) && slotOk(op.b) && op.a[0] !== op.b;
   if (op?.kind !== "copy" && op?.kind !== "move") return false;
@@ -51,13 +52,13 @@ export function realPedalAllows(op) {
 /**
  * May the real pedal Undo this operation record (findUndoable's pick)? Only a completed, engine-made
  * Copy of up to 16 patches (one step each) or Move of up to 16 (up to two steps each, 0.12.0; a no-op step is
- * dropped), one-patch Rename, Clear (one step) or Swap (one or two steps), or bank
+ * dropped), one-patch Rename, Clear or block apply (one step) or Swap (one or two steps), or bank
  * Copy (up to 4) or bank Move or Swap (up to 8, 0.10.0), with every step writable; not a recovery and not
  * itself an Undo. undo.js's own strict check still runs before anything is written.
  */
 export function realPedalUndoable(record) {
   const steps = Array.isArray(record?.steps) ? record.steps : [];
-  const most = { copy: MAX_SELECTED_PATCHES, move: 2 * MAX_SELECTED_PATCHES, swap: 2, rename: 1, clear: 1, "bank-copy": 4, "bank-move": 8, "bank-swap": 8 }[record?.op];
+  const most = { copy: MAX_SELECTED_PATCHES, move: 2 * MAX_SELECTED_PATCHES, swap: 2, rename: 1, clear: 1, "block-apply": 1, "bank-copy": 4, "bank-move": 8, "bank-swap": 8 }[record?.op];
   return !!record && record.kind === "operation" && record.state === "complete" && !!most &&
     record.recoveryOf == null && record.undoOf == null && steps.length >= 1 && steps.length <= most &&
     steps.every((s) => slotOk(s?.slot));

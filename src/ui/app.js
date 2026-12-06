@@ -16,7 +16,8 @@ import { CopyError, describePlan, executeWrite, prepareCopy, prepareUndo } from 
 import { journalZip, planJournalZip } from "../core/journal.js";
 import { confirmPlan, executePlan } from "../core/executor.js";
 import { captureForPlan } from "../core/capture.js";
-import { buildPlan, formatPreview, previewPlan, UNSAVED_EDITS_WARNING } from "../core/plan.js";
+import { buildPlan, formatPreview, OTHER_EDITORS_LINE, PlanError, previewPlan, UNSAVED_EDITS_WARNING } from "../core/plan.js";
+import { ROLE_BLOCK } from "../core/layout.js";
 import { GP200 } from "../core/device.js";
 import { actionsFor, PLANNED } from "../core/actions.js";
 import { openSource, prstForSlot } from "../core/backup-source.js";
@@ -37,7 +38,8 @@ import { bankSlots, labelToSlot, slotSpan, slotToDisplayLabel } from "../core/sl
 import { sha256Hex } from "../core/sha256.js";
 import { patchSummary } from "../core/summary.js";
 import {
-  createTemplate, duplicateTemplate, importTemplates, isLossy, parseTemplateFile, PROVENANCE, provenanceText, renameTemplate, setTemplateNotes,
+  blockKindLabel, blockSaveRefusal, blockSaveTechnical, createBlockTemplate, createTemplate, duplicateTemplate, importTemplates, isBlocks, isLossy, parseTemplateFile, PROVENANCE, provenanceText,
+  renameTemplate, sameBlocksTemplates, setTemplateNotes,
   templateFile, templatesFromLoaded, templatesMatching,
 } from "../core/templates.js";
 import { classifyDumpDiff } from "../core/volatile.js";
@@ -51,7 +53,7 @@ import { buildUndoPlan, checkUndo, findUndoable, runUndo, UndoError } from "../c
 import { realPedalAllows, realPedalSourcesOk, realPedalUndoable } from "../core/real-pedal.js";
 import { LOCK_NAMES, OWNERSHIP_TEXT, OwnershipError, PedalOwnership, requestWakeLock } from "../core/ownership.js";
 import { storageCopyZip, upgradeNotice } from "../core/storage-upgrade.js";
-import { askChoice, askDestination, askText, showInfo } from "./dialogs.js";
+import { askChoice, askDestination, askPick, askText, showInfo } from "./dialogs.js";
 import { renderTemplateDetails, renderTemplateList } from "./templates-panel.js";
 import { createBankGrid } from "./bank-grid.js";
 import { createBankMap } from "./bank-map.js";
@@ -392,7 +394,7 @@ function renderSummaryPanel() {
       if (m.length) s.matchText = `Same patch also: ${m.join("; ")}.`;
     }
     if (s?.read) s.exactHint = exactHint(slot);
-    renderSummary($("summary-body"), s, actionsFor("patch", { read: slot !== null && ui.view.slots[slot].read, connected: state.connected, unused: slot !== null && ui.view.slots[slot].unused, demo: DEMO, slot, several: selection.size > 1 }),
+    renderSummary($("summary-body"), s, actionsFor("patch", { read: slot !== null && ui.view.slots[slot].read, connected: state.connected, unused: slot !== null && ui.view.slots[slot].unused, demo: DEMO, slot, several: selection.size > 1, blockTemplates: blockTemplateCount() }),
       (id) => doAction(id, "patch", slot), onGroup, { empty: PANEL_EMPTY, kinds: slot === null ? [] : [...new Set(ui.view.slots[slot].irNam.map((d) => d.kind))] });
   }
   $("summary").classList.toggle("open", ui.summaryOpen && slot !== null);
@@ -463,7 +465,8 @@ function onMenu(kind, id, anchor) {
   if (kind === "patch") {
     const s = ui.view.slots[id];
     openMenu(anchor, `${s.label}${s.read ? ` · ${s.unused ? "unused" : s.name || "(no name)"}` : ""}`,
-      actionsFor("patch", { read: s.read, connected: state.connected, unused: s.unused, demo: DEMO, slot: id, several: selection.size > 1 }), (a) => doAction(a, "patch", id));
+      actionsFor("patch", { read: s.read, connected: state.connected, unused: s.unused, demo: DEMO, slot: id, several: selection.size > 1, blockTemplates: blockTemplateCount() }),
+      (a) => doAction(a, "patch", id));
   } else {
     const b = ui.view.banks[id - 1];
     openMenu(anchor, `Bank ${id}`, actionsFor("bank", { anyRead: b.anyRead, connected: state.connected, demo: DEMO, bank: id, writableBanks: WRITABLE_BANKS }),
@@ -484,6 +487,13 @@ function doAction(id, kind, target) {
       break;
     case "save-template":
       saveLiveAsTemplate(target);
+      break;
+    case "save-amp-template":
+    case "save-mod-template":
+      saveLiveBlockTemplate(target, id === "save-amp-template" ? "AMP" : "MOD");
+      break;
+    case "apply-template":
+      startApplyTemplate(target);
       break;
     case "select-bank":
       selection.clickBank(target);
@@ -753,7 +763,7 @@ async function connect() {
     let io;
     if (DEMO) {
       const { FakePedal } = await import("../dev/fake-pedal.js");
-      const { realisticDemoDumps } = await import("../dev/demo-patches.js");
+      const { blockDemoVariety, realisticDemoDumps } = await import("../dev/demo-patches.js");
       // &drift: the second read of 10-B returns one changed byte at a read-volatile position
       // (tail block entry 0 +6): RAW DUMP differs, PATCH CONTENT identical.
       // &drift=content: the changed byte is patch content (effect block 0, param 0) instead.
@@ -769,6 +779,8 @@ async function connect() {
         return chunks.map((x, i) => (i === ci ? c : x));
       };
       const dumps = realisticDemoDumps(skeleton);
+      // Phase 4 (&blocks): a few demo patches with their own amps, cabinets and MODs, for block templates. Demo only.
+      if (new URLSearchParams(location.search).has("blocks")) blockDemoVariety(dumps);
       // S3.1 review (&keep): the demo pedal keeps what was written to it across reloads of this tab, like a
       // real pedal does, so an interrupted operation can be checked after a "restart". Demo only.
       if (new URLSearchParams(location.search).has("keep")) demoKeep(dumps);
@@ -1068,7 +1080,7 @@ async function backupFolder() {
 async function saveToBackupFolder(label, z) {
   const dir = await backupFolder();
   if (!dir) return null;
-  const r = await saveToFolder(dir, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian before-image",
+  const r = await saveToFolder(dir, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian automatic backup",
     onAttemptFailed: (a) => log.warn(`${label}: automatic save attempt ${a.attempt} of ${a.of} (${a.name}) failed at the ${a.step} step: ${a.error}`) });
   const line = describeFolderSave(label, r);
   if (r.status === "confirmed") {
@@ -1078,7 +1090,7 @@ async function saveToBackupFolder(label, z) {
   return r;
 }
 
-const folderNote = (saved) => (saved?.method === "folder" ? ` Before-image saved and verified: ${saved.folder}\\${saved.name}.` : "");
+const folderNote = (saved) => (saved?.method === "folder" ? ` Automatic backup saved and verified: ${saved.folder}\\${saved.name}.` : "");
 
 /**
  * The before-image file of an engine write (Copy, Move, Swap, Undo, recovery): the backup folder first
@@ -1086,13 +1098,13 @@ const folderNote = (saved) => (saved?.method === "folder" ? ` Before-image saved
  * was saved AND verified (beforeImageVerified); the user may only try saving again.
  */
 async function saveOperationBeforeImage(what, plan, z) {
-  const label = `Before-image for ${what}`;
-  const saveIt = () => saveConfirmed(label, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian before-image", offerRetry: false });
+  const label = `Automatic backup for ${what}`;
+  const saveIt = () => saveConfirmed(label, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian automatic backup", offerRetry: false });
   let saved = await saveToBackupFolder(label, z);
   if (!beforeImageVerified(saved, z.bytes)) saved = await saveIt();
   while (!beforeImageVerified(saved, z.bytes)) {
     const choice = await askBeforeImageRetry(plan.steps.map((s) => s.label).join(", "), describeSave(label, saved));
-    if (choice !== "retry") { setStatus(`${what}: cancelled. Nothing was written (no verified before-image file).`); return null; }
+    if (choice !== "retry") { setStatus(`${what}: cancelled. Nothing was written (no verified backup file).`); return null; }
     saved = await saveIt();
   }
   return saved;
@@ -1102,8 +1114,8 @@ async function saveOperationBeforeImage(what, plan, z) {
 async function showBackupFolder() {
   const dir = await backupFolder();
   const perm = dir ? await folderPermission(dir) : null;
-  const now = !dir ? "No backup folder is set: each change to the pedal asks where to save its before-image."
-    : perm === "granted" ? `Folder: ${dir.name}. Ready: before-images are saved here automatically.`
+  const now = !dir ? "No backup folder is set: each change to the pedal asks where to save its automatic backup."
+    : perm === "granted" ? `Folder: ${dir.name}. Ready: automatic backups are saved here.`
       : `Folder: ${dir.name}. Needs permission again (${perm}). Allow access now, or the browser asks at the next change.`;
   const own = !dir ? [{ value: "choose", label: "Choose folder…", primary: true, focus: true }]
     : [...(perm === "granted" ? [] : [{ value: "allow", label: "Allow access", primary: true, focus: true }]),
@@ -1111,8 +1123,8 @@ async function showBackupFolder() {
   const go = await askChoice({
     title: "Backup folder",
     message: [now,
-      "Before every Copy, Move, Swap, Undo or recovery write, its before-image file is saved in this folder, then read back and checked. " +
-      "If that fails, the save dialog opens as before. Nothing is written to the pedal without a verified before-image.",
+      "Before every Copy, Move, Swap, Undo or recovery write, an automatic backup of the slots it changes is saved in this folder, then read back and checked. " +
+      "If that fails, the save dialog opens as before. Nothing is written to the pedal without a verified backup.",
       "Existing files are never replaced. The browser shows only the folder's name, not its full path. A folder such as C:\\GP 200\\Backups works well."],
     choices: [...own, { value: "close", label: "Close" }],
   });
@@ -1128,7 +1140,7 @@ async function showBackupFolder() {
       }
       await stores.settings.set(FOLDER_KEY, h);
       log.info(`Backup folder set: ${h.name}`, { keep: true });
-      setStatus(`Backup folder set: ${h.name}. Before-images are saved there automatically.`, "ok");
+      setStatus(`Backup folder set: ${h.name}. Automatic backups are saved there.`, "ok");
     } else if (go === "allow") {
       const p = await renewPermission(dir);
       setStatus(p === "granted" ? `Backup folder ${dir.name}: access allowed.`
@@ -1136,7 +1148,7 @@ async function showBackupFolder() {
     } else if (go === "stop") {
       await stores.settings.set(FOLDER_KEY, null);
       log.info("Backup folder no longer used", { keep: true });
-      setStatus("Backup folder no longer used: each change asks where to save its before-image. No file was deleted.");
+      setStatus("Backup folder no longer used: each change asks where to save its automatic backup. No file was deleted.");
     }
   } catch (e) {
     setStatus(`Backup folder: the setting could not be saved (${e?.message ?? e})`, "err");
@@ -1579,7 +1591,10 @@ function renderBackupParts() {
     tplRoot.append(imp);
   }
   const tl = el("ul", "info-list", "");
-  for (const t of a.templates) tl.append(el("li", "", `${t.name} · patch "${t.derived.patchName}" · ${isLossy(t) ? "from a .prst file (not exact)" : "exact"}`));
+  for (const t of a.templates) {
+    tl.append(el("li", "", `${t.name} · ${isBlocks(t) ? `${blockKindLabel(t)}${t.origin?.patchName ? ` from "${t.origin.patchName}"` : ""}` : `patch "${t.derived.patchName}"`} · ` +
+      `${isLossy(t) ? "from a .prst file (not exact)" : "exact"}`));
+  }
   if (!a.templates.length) tl.append(el("li", "", "(none)"));
   tplRoot.append(tl);
   // History: the archived journal. A record only: never Undo, never imported.
@@ -1796,6 +1811,17 @@ async function doBackupAction(id, slot) {
       // The backup is the source: no pedal read (decision 2).
       await savePrst(prstForSlot(src, slot, skeleton), exportFileName(slot, dump), dump);
       break;
+    case "backup-save-amp-template":
+    case "backup-save-mod-template":
+      await saveBlockTemplate({
+        dump, role: id === "backup-save-amp-template" ? "AMP" : "MOD", label,
+        provenance: src.provenance[slot] === "prst" ? PROVENANCE.PRST : PROVENANCE.BACKUP,
+        origin: {
+          from: "backup", slot, label, backupFile: src.fileName, backupSha256: src.fileSha256,
+          backupFormat: src.info.format, backupKind: src.info.kind, readNumber: src.readNumber, readAt: src.startedAt,
+        },
+      });
+      break;
     case "backup-save-template":
       await saveAsTemplate({
         dump, defaultName: displayName(dump) || label,
@@ -2010,8 +2036,11 @@ async function checkAndRecover() {
   let acknowledge = false;
   if (check.heldOnlyInBackup.length) {
     const names = check.heldOnlyInBackup.map((h) => `"${h.name}" (from ${h.label})`).join(", ");
-    acknowledge = (await askChoice({ title: "Not found in the affected slots", message: [`${names}: not found in the affected slots; ` +
-      "it may exist elsewhere on the pedal. It stays in this operation's record and its before-image file. Nothing is deleted.",
+    const first = check.samePatch
+      ? `${check.heldOnlyInBackup.map((h) => `${h.label} "${h.name}"`).join(", ")}: its version from before this operation is kept in ` +
+        "this operation's record and its backup file. Nothing is deleted."
+      : `${names}: not found in the affected slots; it may exist elsewhere on the pedal. It stays in this operation's record and its backup file. Nothing is deleted.`;
+    acknowledge = (await askChoice({ title: check.samePatch ? "Earlier version kept in the backup" : "Not found in the affected slots", message: [first,
     "Accept the pedal as it is now? This is recorded as \"accepted current state\", not as completed."],
     choices: [{ value: "yes", label: `I understand: accept it` }, { value: "no", label: "Cancel", focus: true }] })) === "yes";
     if (!acknowledge) {
@@ -2198,9 +2227,115 @@ async function saveLiveAsTemplate(slot) {
   });
 }
 
+// ---- block templates (Phase 4) ----
+const blockTemplateCount = () => tplUi.list.filter(isBlocks).length;
+
+async function saveLiveBlockTemplate(slot, role) {
+  const got = await freshLiveDump(slot, role === "AMP" ? "Save amp as template" : "Save MOD as template");
+  if (!got) return;
+  await saveBlockTemplate({
+    dump: got.dump, role, label: slotToDisplayLabel(slot), provenance: PROVENANCE.PEDAL,
+    origin: { from: "pedal", slot, label: slotToDisplayLabel(slot), readNumber: got.readNumber, readAt: got.readAt },
+  });
+}
+
+
+/**
+ * Save the amp (with its cabinet by default, or alone) or the MOD of `dump` as a block template. Asks which blocks
+ * (amp only), then a name; refuses a block outside the policy with the reason. No pedal access.
+ */
+async function saveBlockTemplate({ dump, role, label, provenance, origin }) {
+  const title = role === "AMP" ? "Save amp as template" : "Save MOD as template";
+  const own = blockSaveRefusal(dump, ROLE_BLOCK[role]);
+  if (own) {
+    log.info(`${title} refused for ${label}: ${blockSaveTechnical(dump, ROLE_BLOCK[role])}`);
+    setStatus(`${title}: not possible for ${label}: ${own}. Nothing was saved.`, "err");
+    return;
+  }
+  let blocks = [ROLE_BLOCK[role]];
+  if (role === "AMP") {
+    const cab = blockSaveRefusal(dump, ROLE_BLOCK.CAB);
+    const pick = await askChoice({
+      title: `${title} (${label})`,
+      message: [cab ? `Amp and cabinet isn't possible here: ${cab}. Amp only is possible.`
+          : "Amp and cabinet keeps the pair together. Amp only leaves the cabinet of each patch you apply it to as it is.",
+        "On and off are never saved: applying a template keeps each effect on or off as it is in that patch."],
+      choices: [...(cab ? [] : [{ value: "both", label: "Amp and cabinet", primary: true, focus: true }]),
+        { value: "amp", label: "Amp only", focus: !!cab }, { value: "cancel", label: "Cancel" }],
+    });
+    if (pick !== "both" && pick !== "amp") return;
+    if (pick === "both") blocks = [ROLE_BLOCK.AMP, ROLE_BLOCK.CAB];
+  }
+  const what = blocks.length === 2 ? "amp and cabinet" : role === "AMP" ? "amp" : "MOD";
+  const name = await askText({
+    title, label: "Template name", value: `${displayName(dump) || label} ${role === "AMP" ? "amp" : "MOD"}`,
+    hint: `The ${what} settings of ${label}, exactly as stored (model and every value). Source: ${provenanceText({ kind: "blocks", provenance })}. ` +
+      "A template is kept by the Librarian, not on the pedal.",
+  });
+  if (!name) return;
+  let t;
+  try {
+    t = createBlockTemplate({ dump, blocks, name, provenance, origin: { ...origin, appVersion: APP_VERSION } });
+  } catch (e) {
+    setStatus(`${title}: ${e.message}. Nothing was saved.`, "err");
+    return;
+  }
+  await loadTemplates();
+  const same = sameBlocksTemplates(tplUi.list, t);
+  if (same.length) {
+    const go = await askChoice({
+      title: "These settings are already a template",
+      message: `Identical to ${same.map((x) => `"${x.name}"`).join(", ")}. Save another copy anyway?`,
+      choices: [{ value: "cancel", label: "Cancel", primary: true, focus: true }, { value: "save", label: "Save anyway" }],
+    });
+    if (go !== "save") return;
+  }
+  try {
+    await templateStore.put(t);
+  } catch (e) {
+    setStatus(`Template NOT saved: ${e.message}`, "err");
+    log.error(`Template "${name}" NOT saved: ${e.message}`);
+    return;
+  }
+  await loadTemplates();
+  renderSummaryPanel(); // Apply template… may now have something to offer
+  log.info(`Template "${t.name}" saved (${t.derived.roles}: ${t.derived.blocks.map((b) => `${b.role} ${b.modelText}`).join(", ")}; ` +
+    `${t.provenance}, from ${label})`, { keep: true });
+  setStatus(`Template "${t.name}" saved: ${blockKindLabel(t)} from ${label}.`, "ok");
+}
+
+/**
+ * Apply template…: choose a block template, then the normal write sequence (runOperation): fresh read, plan,
+ * Now → After preview, capture, before-image, verified write, Undo. A template the plan would refuse for this patch
+ * (nothing to change, an assignment on a block whose model changes, ...) is listed with the planner's own reason.
+ */
+async function startApplyTemplate(slot) {
+  if (state.busy || !state.device || !state.connected) return;
+  await loadTemplates();
+  const list = tplUi.list.filter(isBlocks);
+  if (!list.length) { setStatus("No amp or MOD templates yet: use Save amp as template… or Save MOD as template… first."); return; }
+  const dump = latest()?.dumps?.[slot];
+  const opOf = (t) => ({ kind: "block-apply", slot, template: { id: t.id, name: t.name, blocks: t.payload.blocks } });
+  const whyNot = (t) => {
+    if (!dump) return null; // the plan reads the slot afresh and decides
+    try { buildPlan(opOf(t), new Map([[slot, dump]])); return null; } catch (e) { return e instanceof PlanError ? e.message.replace(/ Nothing was written\.$/, "") : null; }
+  };
+  const v = ui.view.slots[slot];
+  const pick = await askPick({
+    title: `Apply a template to ${slotToDisplayLabel(slot)} "${v?.name || "(no name)"}"`,
+    hint: "Only the template's effects change; everything else on the patch stays as it is. The next step shows what will change; " +
+      "nothing is written yet.",
+    items: list.map((t) => ({ value: t.id, label: t.name, why: whyNot(t),
+      detail: `${blockKindLabel(t)}${t.origin?.patchName ? ` · from "${t.origin.patchName}"` : ""}` })),
+  });
+  if (!pick) return;
+  const t = list.find((x) => x.id === pick);
+  await runOperation(opOf(t));
+}
+
 // ---- the Templates panel ----
 function templateMatches(t) {
-  return crossMatches(t.derived.normalizedKey).filter((x) => !x.startsWith("template"));
+  return isBlocks(t) ? [] : crossMatches(t.derived.normalizedKey).filter((x) => !x.startsWith("template"));
 }
 
 function renderTemplates() {
@@ -2397,18 +2532,20 @@ function showHelp() {
         "Back up… saves everything (the 256 patches, your templates and the history) as one file. To back up only some patches, select them and use Back up selected.",
         "The find field searches patch names; type a slot such as 36-A and press Enter to go to it.",
         "Each patch has a ⋯ menu: summary, save as template, export."] },
-      { heading: "Templates", lines: ["Complete patches kept by the Librarian in this browser, not on the pedal.",
+      { heading: "Templates", lines: ["Kept by the Librarian in this browser, not on the pedal: complete patches, and amp or MOD templates.",
+        "Save amp as template… keeps a patch's amp and cabinet (or the amp only); Save MOD as template… its modulation. " +
+        "Apply template…, in a patch's panel, puts those settings into that patch: only the template's effects change, and it can be undone.",
         "Import and export them here."] },
       { heading: "Backups", lines: ["Open a backup file or a .prst file to look through it and compare it with your pedal. Read only.",
         "A full backup also shows its templates (to import) and its history (a record only)."] },
       { heading: "Dropping a file", lines: ["Drop a backup or .prst file onto the window to open it in Backups, or a template file to import it in Templates. Nothing is written to the pedal."] },
-      { heading: "Undo", lines: ["After a change to the pedal -- a Test-tools copy, or a Copy, Move, Swap, Rename or Clear from a menu -- an Undo button " +
+      { heading: "Undo", lines: ["After a change to the pedal -- a Test-tools copy, or a Copy, Move, Swap, Rename, Apply template or Clear from a menu -- an Undo button " +
         "appears on the Pedal tab, saying what it undoes. Only the most recent change can be undone, and only while nothing else has " +
         "touched its slots since.", "On your GP-200 (not the demo), Copy, Move and Swap of one patch work between any slots, " +
-        "Rename changes one patch's name in its own slot, Clear… puts the built-in default back in one slot, and a bank's menu copies, moves or swaps all four of its slots. " +
+        "Rename changes one patch's name in its own slot, Apply template… changes one patch's amp, cabinet or MOD, Clear… puts the built-in default back in one slot, and a bank's menu copies, moves or swaps all four of its slots. " +
         "Copy to… and Move to… in the selection bar take up to 16 selected patches, from any banks, to consecutive slots, in bank and slot order; unused slots are skipped. Swap of several patches is demo mode only, for now."] },
       { heading: "More ▾", lines: ["Less common things: read the pedal again, compare two backup files, the log, and what's coming.",
-        "Backup folder…, on the Pedal tab: choose a folder where each change's before-image file is saved automatically, without a save dialog.",
+        "Backup folder…, on the Pedal tab: choose a folder where each change's automatic backup is saved, without a save dialog.",
         "Test tools (bank 60), on the Pedal tab: a temporary development tool that copies one patch into bank 60 to check writing to the pedal."] },
     ],
   });
@@ -2839,8 +2976,8 @@ const slotsNow = (slots) => slots.map((d) => {
 async function runOperation(op, { skipped = [] } = {}) {
   if (!state.device) return;
   if (!DEMO && !realPedalAllows(op)) { // 0.6.0: one patch, Copy, Move or Swap, between any two slots; 0.8.0: Rename; 0.10.0: banks; 0.11.0: Clear
-    log.warn(`Refused on the real pedal (only Copy and Move of up to 16 patches, one-patch Swap, Rename and Clear, and bank Copy, Move and Swap are enabled): ${JSON.stringify(op)}`);
-    setStatus("Refused: on your GP-200 only Copy and Move of up to 16 patches, Swap, Rename and Clear of one patch, and bank Copy, Move and Swap, are enabled. Nothing was written.", "err");
+    log.warn(`Refused on the real pedal (only Copy and Move of up to 16 patches, one-patch Swap, Rename, Clear and template apply, and bank Copy, Move and Swap are enabled): ${JSON.stringify(op)}`);
+    setStatus("Refused: on your GP-200 only Copy and Move of up to 16 patches, Swap, Rename, Clear and template apply of one patch, and bank Copy, Move and Swap, are enabled. Nothing was written.", "err");
     return;
   }
   const bank = op.kind.startsWith("bank-");
@@ -2851,6 +2988,9 @@ async function runOperation(op, { skipped = [] } = {}) {
     if (op.kind === "rename") {
       sources = dests = [op.slot];
       what = `Rename ${slotToDisplayLabel(op.slot)} to ${quoteName(op.name)}`;
+    } else if (op.kind === "block-apply") {
+      sources = dests = [op.slot];
+      what = `Apply template ${quoteName(op.template.name)} to ${slotToDisplayLabel(op.slot)}`;
     } else if (op.kind === "clear") {
       sources = dests = [op.slot];
       what = `Clear ${slotToDisplayLabel(op.slot)}`;
@@ -2865,7 +3005,7 @@ async function runOperation(op, { skipped = [] } = {}) {
     return;
   }
   // As the Test tools do: an unfinished operation blocks its slots before anything is read or previewed.
-  const writes = kind === "copy" || kind === "rename" || kind === "clear" ? dests : [...sources, ...dests];
+  const writes = kind === "copy" || kind === "rename" || kind === "clear" || kind === "block-apply" ? dests : [...sources, ...dests];
   const clear = await writeClearance(operationsStore, journal, writes);
   if (!clear.ok) {
     setStatus(`${what}: ${clear.message}`, "err");
@@ -2879,6 +3019,7 @@ async function runOperation(op, { skipped = [] } = {}) {
     }
     plan = buildPlan(op, dumps, { moveClearAllowed: !!latest()?.defaultCheck?.moveClearAllowed, log });
   } catch (e) {
+    if (e.detail?.technical) log.info(`${what}: refused (${e.code}): ${e.detail.technical}`, { keep: true });
     setStatus(`${what}: ${e.message}`, "err");
     return;
   }
@@ -2921,11 +3062,13 @@ async function runOperation(op, { skipped = [] } = {}) {
 /** 0.13.0: a write preview, ending with where the before-image goes and, standing out, the unsaved-edits warning. */
 async function writeMessage(preview) {
   const lines = previewMessage(preview);
-  const warns = (l) => typeof l === "string" && l.includes(UNSAVED_EDITS_WARNING);
+  // Final polish: the pedal-switch warning and the close-other-editors line share one prominent block.
+  const warns = (l) => typeof l === "string" && (l.includes(UNSAVED_EDITS_WARNING) || l === OTHER_EDITORS_LINE);
   const dir = await backupFolder();
+  const warning = [...lines.filter((l) => warns(l) && l !== OTHER_EDITORS_LINE), ...lines.filter((l) => l === OTHER_EDITORS_LINE)].join(" ");
   return [...lines.filter((l) => !warns(l)),
     { destination: beforeImageDestination(dir, dir ? await folderPermission(dir) : null) },
-    ...lines.filter(warns).map((warning) => ({ warning }))];
+    ...(warning ? [{ warning }] : [])];
 }
 
 /**
@@ -3040,6 +3183,7 @@ async function engineUndo() {
  *  S3.1 engine (preview, confirmation, before-image, executor); &crash=upload-N | before-N
  *  simulates the tab crashing during the next operation (or recovery); &keep keeps the demo
  *  pedal's contents across reloads in this tab,
+ *  &blocks gives banks 1-2 their own amps, cabinets and MODs (Phase 4 block templates),
  *  &debug switch debug logging on first. */
 async function demoScript(p) {
   if (!p.has("auto")) return;

@@ -86,3 +86,29 @@ export function demoDumps(skeleton) {
   }
   return dumps;
 }
+
+/**
+ * Phase 4 demo (`?demo&blocks` only; the default demo data, and the history evidence built from it, are
+ * unchanged): banks 1 and 2 get different amps, cabinets and MODs, so block templates can be saved and
+ * applied. 1-C has a User IR and a control on its MOD; 1-D a SnapTone amp. Invented values.
+ */
+export function blockDemoVariety(dumps) {
+  const at = (block, rel) => 0x78 + block * 0x48 + rel;
+  const set = (slot, block, model, values = []) => {
+    const d = dumps.get(slot);
+    for (let i = 0; i < 4; i++) d[at(block, 8 + i)] = (model >>> (8 * i)) & 0xff;
+    values.forEach((v, k) => d.set(new Uint8Array(new Float32Array([v]).buffer), at(block, 12 + 4 * k)));
+    d[at(block, 5)] = 1;
+  };
+  const AMP = 3, CAB = 5, MOD = 7;
+  set(0, AMP, 0x07000010, [40, 55, 60, 50, 45]); set(0, CAB, 0x0a000012, [1, 55]); set(0, MOD, 0x04000003, [50, 40]);
+  set(1, AMP, 0x0700006b, [70, 50, 50, 65, 72]); set(1, CAB, 0x0a00002e, [1, 60]); set(1, MOD, 0x01000029, [30]);
+  set(2, AMP, 0x07000020, [35, 50, 50, 50, 50]); set(2, CAB, 0x0a100004); set(2, MOD, 0x04000010, [60, 20]);
+  dumps.get(2)[0x44d - 0x28] = MOD; // a control on 1-C's MOD
+  dumps.get(2)[0x44e - 0x28] = 1;
+  set(3, AMP, 0x0f000002);
+  set(4, AMP, 0x07000033, [50, 50, 50, 50, 50]); set(4, CAB, 0x0a000020, [1, 50]);
+  dumps.get(5)[at(CAB, 5)] = 0; // 2-B: cabinet off
+  set(5, MOD, 0x04000007, [65, 35]);
+  return dumps;
+}

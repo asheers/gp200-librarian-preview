@@ -266,6 +266,53 @@ export function askChoice({ title, message, choices, tick = null }) {
 }
 
 /**
+ * Phase 4: choose one item from a list (e.g. a template). Items that cannot be used are shown, disabled, with
+ * their reason. Nothing is chosen until the user picks one. Resolves with the item's value, or null.
+ * @param {{title: string, hint?: string, ok?: string,
+ *   items: {value: string, label: string, detail?: string, why?: string|null}[]}} o
+ */
+export function askPick({ title, hint = "", items, ok = "Continue" }) {
+  const { dlg, form } = make(title);
+  if (hint) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = hint;
+    form.append(p);
+  }
+  const list = document.createElement("div");
+  list.className = "pick-list";
+  list.setAttribute("role", "radiogroup");
+  const span = (cls, text) => { const e = document.createElement("span"); e.className = cls; e.textContent = text; return e; };
+  const radios = items.map((it, i) => {
+    const lab = document.createElement("label");
+    lab.className = `pick-item${it.why ? " off" : ""}`;
+    const r = document.createElement("input");
+    r.type = "radio";
+    r.name = "pick";
+    r.value = String(i);
+    r.disabled = !!it.why;
+    const text = span("pick-text", "");
+    text.append(span("pick-label", it.label));
+    if (it.detail) text.append(span("pick-detail", it.detail));
+    if (it.why) text.append(span("pick-why", it.why));
+    lab.append(r, text);
+    list.append(lab);
+    return r;
+  });
+  form.append(list);
+  const [okBtn] = actions(form, [{ value: "ok", label: ok, primary: true }, { value: "cancel", label: "Cancel" }]);
+  const chosen = () => radios.find((r) => r.checked);
+  const sync = () => { okBtn.disabled = !chosen(); };
+  for (const r of radios) r.addEventListener("change", sync);
+  sync();
+  return new Promise((resolve) => {
+    finish(dlg, resolve, (v) => (v === "ok" && chosen() ? items[Number(chosen().value)].value : null));
+    dlg.showModal();
+    (radios.find((r) => !r.disabled) ?? okBtn).focus();
+  });
+}
+
+/**
  * Show read-only information in sections. Resolves when closed.
  * @param {{title: string, sections: {heading: string, note?: string, lines: string[]}[]}} o
  */

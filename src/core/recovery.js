@@ -57,7 +57,7 @@ import { contentKey } from "./match.js";
 import { operationKey } from "./operations.js";
 import { OwnershipError } from "./ownership.js";
 import { displayName, irNamDependencies } from "./patch.js";
-import { checkOrdering, OTHER_EDITORS_LINE, SECONDS_PER_WRITE, switchLine, trackPatches } from "./plan.js";
+import { checkOrdering, OTHER_EDITORS_LINE, SAME_PATCH_KINDS, SECONDS_PER_WRITE, switchLine, trackPatches } from "./plan.js";
 import { slotToDisplayLabel } from "./slots.js";
 import { EXPECTED_DUMP_LEN } from "./sysex.js";
 import { classifyDumpDiff } from "./volatile.js";
@@ -221,6 +221,8 @@ export async function checkOperation(device, record, { ownership, log = null, no
   const allowedRecovery = overall === "incomplete" ? [] : [...(changed ? ["put-back"] : []), ...(overall === "partial" ? ["finish"] : [])];
   const check = {
     target: operationKey(record), legacy: !!record.legacy, action: record.action ?? record.title ?? "an operation",
+    // A Rename or template apply keeps the patch in its slot: what the backup alone holds is its earlier version (wording only).
+    samePatch: SAME_PATCH_KINDS.includes(record.op),
     checkedAt: now().toISOString(), overall, slots, heldOnlyInBackup, allowedDecisions, allowedRecovery,
   };
   // The fresh reads, for a recovery plan built from this check (not enumerable: never copied into a record).
@@ -228,7 +230,8 @@ export async function checkOperation(device, record, { ownership, log = null, no
   check.lines = describe(check);
   check.proposals = proposals(check);
   log?.info(`${logLabel} (${check.action}): ${overall}; ` + slots.map((s) => `${s.label} ${s.found}`).join(", ") +
-    (heldOnlyInBackup.length ? `; only in the saved backup: ${heldOnlyInBackup.map((h) => `${h.label} "${h.name}"`).join(", ")}` : ""), { keep: true });
+    (heldOnlyInBackup.length ? `; ${check.samePatch ? "earlier version kept in the saved backup" : "only in the saved backup"}: ` +
+      heldOnlyInBackup.map((h) => `${h.label} "${h.name}"`).join(", ") : ""), { keep: true });
   return check;
 }
 
@@ -284,9 +287,13 @@ function describe(c) {
       (s.found === "unexpected" ? ` (${s.detail})` : ""));
   }
   for (const h of c.heldOnlyInBackup) {
+    if (c.samePatch) {
+      lines.push(`${h.label} "${h.name}": its version from before this operation is kept in this operation's record and its backup file.`);
+      continue;
+    }
     // Decision 4 (2026-10-19): only the affected slots were read.
     lines.push(`"${h.name}" (from ${h.label}): not found in the affected slots; it may exist elsewhere on the pedal. ` +
-      "It is kept in this operation's record and its before-image file.");
+      "It is kept in this operation's record and its backup file.");
   }
   return lines;
 }
@@ -309,7 +316,8 @@ function proposals(c) {
   if (c.allowedDecisions.includes("accept-current")) {
     out.push({ id: "accept-current", available: true, label: DECISIONS["accept-current"],
       why: "Nothing is written. It is recorded as \"accepted current state\", never as completed." +
-        (c.heldOnlyInBackup.length ? " The patches not found in the affected slots stay in this record and its before-image file." : "") });
+        (!c.heldOnlyInBackup.length ? "" : c.samePatch ? " The earlier version stays in this record and its backup file."
+          : " The patches not found in the affected slots stay in this record and its backup file.") });
   }
   out.push({ id: "leave", available: true, label: "Leave it unresolved for now", why: "Nothing is written; these slots stay blocked for new writes." });
   return out;
@@ -328,8 +336,9 @@ export async function resolveOperation(device, store, record, check, { decision,
     throw new RecoveryError("not-allowed", `"${DECISIONS[decision] ?? decision}" does not fit what the check found (${check.overall}).`);
   }
   if (check.heldOnlyInBackup.length && acknowledgeBackupOnly !== true) {
-    throw new RecoveryError("acknowledge", `Confirm first that ${check.heldOnlyInBackup.map((h) => `"${h.name}"`).join(", ")} ` +
-      "will exist only in the saved backup.");
+    throw new RecoveryError("acknowledge", check.samePatch
+      ? `Confirm first that the earlier version of ${check.heldOnlyInBackup.map((h) => `${h.label} "${h.name}"`).join(", ")} will be kept only in the saved backup.`
+      : `Confirm first that ${check.heldOnlyInBackup.map((h) => `"${h.name}"`).join(", ")} will exist only in the saved backup.`);
   }
   const operation = await lockFor(ownership);
   let reads;
@@ -416,9 +425,9 @@ export function buildRecoveryPlan(record, check, kind, { leaveOut = [], zone = W
   }
   const inputSlots = parts.map((p) => p.slot);
   const unusedAt = (s) => classifyDefault(readOf(s), s).unused;
-  // Rename changes its own slot's content key (the name is part of it); recovering it is not a
-  // loss, just the same patch under a different name (plan.js buildPlan has the same bypass).
-  const survival = record.op === "rename" ? { replaced: [], held: [] } : trackPatches(steps, inputSlots, unusedAt, readOf);
+  // Rename and block apply change its own slot's content key (the name and blocks are part of it); recovering it is not a
+  // loss, just the same patch under a different name or settings (plan.js buildPlan has the same bypass).
+  const survival = SAME_PATCH_KINDS.includes(record.op) ? { replaced: [], held: [] } : trackPatches(steps, inputSlots, unusedAt, readOf);
   const written = new Set(steps.map((s) => s.slot));
   const plan = {
     kind, requested: kind, recovery: true, recoveryOf: check.target,

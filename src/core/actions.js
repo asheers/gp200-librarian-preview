@@ -54,6 +54,9 @@ export const ACTIONS = Object.freeze([
   { id: "summary", label: "Show summary", scope: "patch", enabled: (c) => c.read || "Not read yet" },
   { id: "save-template", label: "Save as template…", scope: "patch", enabled: LIVE_REREAD("it is saved") },
   { id: "export-prst", label: "Export for Valeton editor (.prst)…", scope: "patch", enabled: LIVE_REREAD("export") },
+  // Phase 4: block templates (the AMP with or without its cabinet; the MOD), from a fresh re-read like the whole-patch one.
+  { id: "save-amp-template", label: "Save amp as template…", scope: "patch", enabled: LIVE_REREAD("it is saved") },
+  { id: "save-mod-template", label: "Save MOD as template…", scope: "patch", enabled: LIVE_REREAD("it is saved") },
   // S3.2 slice 1: one patch at a time (PATCH_WRITE above)
   { id: "copy-to", label: "Copy to…", scope: "patch", enabled: PATCH_WRITE("copy-to") },
   { id: "move-to", label: "Move to…", scope: "patch", enabled: PATCH_WRITE("move-to") },
@@ -61,6 +64,9 @@ export const ACTIONS = Object.freeze([
   // S3.3: rename one patch, same gate as Copy/Move/Swap (PATCH_WRITE above; real pedal since 0.8.0)
   { id: "rename", label: "Rename…", scope: "patch", enabled: PATCH_WRITE("rename") },
   // 0.11.0: one patch back to the built-in default (the last write action); an unused slot has nothing to clear.
+  // Phase 4: write a block template's blocks over this patch (same gate as Rename; it needs a block template to choose).
+  { id: "apply-template", label: "Apply template…", scope: "patch",
+    enabled: (c) => { const r = PATCH_WRITE("apply-template")(c); return r === true && !c.blockTemplates ? "No amp or MOD templates yet: save one first" : r; } },
   { id: "clear", label: "Clear…", scope: "patch", enabled: (c) => { const r = PATCH_WRITE("clear")(c); return r === true && c.unused ? "Already unused" : r; } },
   // bank
   { id: "select-bank", label: "Select this bank", scope: "bank", enabled: () => true },
@@ -79,6 +85,8 @@ export const ACTIONS = Object.freeze([
   { id: "backup-summary", label: "Show summary", scope: "backup-patch", enabled: IN_BACKUP },
   { id: "backup-save-template", label: "Save as template…", scope: "backup-patch", enabled: IN_BACKUP },
   { id: "backup-export-prst", label: "Export for Valeton editor (.prst)…", scope: "backup-patch", enabled: IN_BACKUP },
+  { id: "backup-save-amp-template", label: "Save amp as template…", scope: "backup-patch", enabled: IN_BACKUP },
+  { id: "backup-save-mod-template", label: "Save MOD as template…", scope: "backup-patch", enabled: IN_BACKUP },
   // selection
   { id: "backup-selection", label: "Back up selected", scope: "selection", enabled: (c) => c.size > 0 || "Nothing selected" },
   { id: "clear-selection", label: "Clear", scope: "selection", enabled: (c) => c.size > 0 || "Nothing selected" },
@@ -92,7 +100,7 @@ export const ACTIONS = Object.freeze([
  */
 export const PLANNED = Object.freeze([
   { id: "restore", label: "Restore from a backup", what: "put patches from a backup back on the pedal" },
-  { id: "template-apply", label: "Apply a template", what: "put a template on the pedal" },
+  { id: "template-apply", label: "Apply a whole-patch template", what: "put a whole-patch template on the pedal (amp and MOD templates can be applied now)" },
 ].map(Object.freeze));
 // Note: single-patch Copy, Move and Swap (S3.2 slice 1) and bank Copy, Move and
 // Swap (slice 3) are built; the real pedal may run them since 0.6.0 and 0.10.0.

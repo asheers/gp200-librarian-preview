@@ -351,7 +351,7 @@ dialog::backdrop { background: rgba(5, 6, 8, 0.72); }
 .act-why { color: var(--warn); } /* a disabled action says why, on screen */
 .act:disabled { opacity: 1; color: var(--muted); border-style: dashed; } /* readable when disabled (its reason must be legible) */
 /* 0.11.0: Clear… on its own row below the grid, red-edged: it removes a patch from the pedal. */
-.sum-clear { grid-template-columns: 1fr; margin-top: 0; }
+.sum-clear, .sum-apply { grid-template-columns: 1fr; margin-top: 0; }
 .act-clear:not(:disabled) { border-color: var(--err); }
 .act-clear .act-label svg { stroke: var(--err); }
 .sum-more { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
@@ -415,6 +415,16 @@ dialog.dlg-wide { width: min(980px, 96vw); }
 .dlg-destination { font-weight: 700; }
 .dlg-warning { padding: 8px 12px; border: 2px solid var(--wr-line); border-radius: 8px; background: var(--wr-bg); color: var(--wr-text); font-weight: 700; }
 .dlg-warning::before { content: "⚠ "; }
+/* Phase 4: choosing one template from a list (dialogs.js askPick), styled like the template rows. */
+.pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; margin: 8px 0; }
+.pick-item { display: flex; align-items: flex-start; gap: 10px; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--raised); cursor: pointer; }
+.pick-item:has(input:checked) { border-color: var(--accent); background: var(--sel-bg); }
+.pick-item.off { cursor: not-allowed; opacity: 0.75; }
+.pick-item input { margin-top: 3px; }
+.pick-text { display: flex; flex-direction: column; min-width: 0; }
+.pick-label { font-weight: 700; }
+.pick-detail { font-size: 12.5px; color: var(--muted); }
+.pick-why { font-size: 12.5px; color: var(--err); }
 .dlg-input { display: block; width: 100%; margin-top: 4px; font: inherit; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--bg); color: var(--text); }
 
 /* ---- Backup Browser (Phase 3 S2): clearly a backup, not the pedal ---- */
