@@ -103,3 +103,19 @@ export async function openSource(bytes, fileName) {
   if (/\.prst$/i.test(fileName) || isPrst(bytes)) return sourceFromPrstFile(bytes, fileName);
   return sourceFromLoaded(await loadBackup(bytes, fileName));
 }
+
+/**
+ * 0.15.0 stage 3: can this slot of a source be restored to the pedal? Only an exact copy (raw) from an accurate
+ * backup (accurate capture, format 2, checksums verified: compare.js accuracyOf). Returns true, or the reason in words.
+ */
+export function restoreRefusal(source, slot) {
+  if (!source || source.type !== "backup") return "A .prst file is not an exact copy: open a Librarian backup to restore";
+  if (source.info?.kind === "templates") return "This file holds templates, not pedal patches";
+  if (!source.provenance.includes("raw")) return "This backup holds only .prst files, which are not exact copies: open a Librarian backup to restore";
+  if (source.info?.accurate !== true) return "Older backup (plain read): its control assignments may be wrong. Make a new backup to restore from";
+  if (slot !== undefined && source.provenance[slot] !== "raw") return "Not in this backup as an exact copy";
+  return null;
+}
+
+/** The slots of a source that can be restored (exact copies in an accurate backup). */
+export const restorableSlots = (source) => (restoreRefusal(source) ? [] : source.provenance.flatMap((p, s) => (p === "raw" ? [s] : [])));

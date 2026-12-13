@@ -80,6 +80,9 @@ export function planJournalZip(plan, { skeleton, title, now = new Date() }) {
     createdAt: now.toISOString(),
     op: plan.kind,
     title,
+    // 0.15.0: how the before-images were read. "active-slot/1": each slot while it was the active patch (capture.js,
+    // since 0.13.0), so its control assignments are exact. Recorded for a future restore from these files.
+    capture: plan.activeSlotCapture === true ? "active-slot/1" : null,
     inputs: plan.inputs.map((i) => ({ slot: i.slot, label: slotToLabel(i.slot), name: i.name, unused: i.unused, raw: rawEntryName(i.slot) })),
     steps: plan.steps.map((s) => ({ step: s.index + 1, slot: s.slot, label: slotToLabel(s.slot), why: s.why, transform: s.transform,
       from: s.from, raw: `write/${slotToLabel(s.slot)}.bin` })),

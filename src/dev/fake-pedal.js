@@ -31,7 +31,8 @@
 // `editBuffer` (unsaved edits on the active patch: they clamp reads, a change to
 // another patch discards them, and with `readsEditBuffer` a read of it returns them),
 // `activeSlotWriteIsNoop` (GP200
-// Studio's unconfirmed report), and `ignoreEditorMode`.
+// Studio's unconfirmed report), `remap` (0.15.0: (activeDump, block, value, targetDump) => the value a read of
+// another slot returns, as H-GC2 found on hardware: some active models renumber a non-zero index), and `ignoreEditorMode`.
 // Anything it does not understand is recorded in `unexpected`.
 //
 // Read-side structure follows GP-200 Patch Manager Web's
@@ -89,7 +90,9 @@ export class FakePedal {
   constructor({
     dumps = new Map(), defaultDump, faults = null, liveNoise = false, onStore = null, activeSlotWriteIsNoop = false,
     ignoreEditorMode = false, answerIdentity = true, replyDelayMs = 0, echoPresetChanges = true, paramCount = null, silentOnSameSlot = false,
+    remap = null,
   } = {}) {
+    this.remap = remap;
     this.echoPresetChanges = echoPresetChanges;
     this.paramCount = paramCount; // (activeDump, block) => parameters of the active patch's model in that block
     this.silentOnSameSlot = silentOnSameSlot;
@@ -179,6 +182,14 @@ export class FakePedal {
       for (const off of ASSIGNMENT_INDEX_FILE_OFFSETS) {
         const i = off - 0x28;
         if (dump[i - 1] <= 10 && dump[i] >= this.paramCount(active, dump[i - 1])) dump[i] = 0;
+      }
+    }
+    if (this.remap && this.activeSlot !== null && slot !== this.activeSlot) {
+      const active = this.editBuffer ?? this.dumpOf(this.activeSlot);
+      dump = Uint8Array.from(dump);
+      for (const off of ASSIGNMENT_INDEX_FILE_OFFSETS) {
+        const i = off - 0x28;
+        if (dump[i - 1] <= 10) dump[i] = this.remap(active, dump[i - 1], dump[i], dump);
       }
     }
     if (this.noise) {

@@ -56,6 +56,7 @@ import { executePlan } from "./executor.js";
 import { contentKey } from "./match.js";
 import { operationKey } from "./operations.js";
 import { OwnershipError } from "./ownership.js";
+import { trustedReads } from "./accurate-capture.js";
 import { displayName, irNamDependencies } from "./patch.js";
 import { checkOrdering, OTHER_EDITORS_LINE, SAME_PATCH_KINDS, SECONDS_PER_WRITE, switchLine, trackPatches } from "./plan.js";
 import { slotToDisplayLabel } from "./slots.js";
@@ -123,18 +124,17 @@ function slotsOf(record) {
   return [...out.values()];
 }
 
-async function readAll(device, slots, log, logLabel = "Check and recover") {
-  const reads = new Map();
-  for (const slot of slots) {
-    try {
-      const { decoded } = await device.readDump(slot);
-      reads.set(slot, isDump(decoded) ? { dump: decoded } : { error: `read ${decoded?.length ?? "no"} bytes` });
-    } catch (e) {
-      reads.set(slot, { error: e.message });
-      log?.warn(`${logLabel}: ${label(slot)} could not be read (${e.message})`);
-    }
+// 0.15.0 stage 2 (D2/D8): the slots are read with a same-model patch active for every assignment index
+// (accurate-capture.js trustedReads), under the operation lock the caller holds. A failure leaves every slot
+// unreadable, so the check says "incomplete" (fail closed) rather than classify a misread index.
+async function readAll(device, slots, log, logLabel = "Check and recover", ownership = null) {
+  try {
+    const t = await trustedReads(device, slots, { ownership, log, operationHeld: true, what: logLabel });
+    return new Map(slots.map((s) => [s, { dump: t.get(s) }]));
+  } catch (e) {
+    log?.warn(`${logLabel}: the slots could not be read with their own models active (${e.message})`);
+    return new Map(slots.map((s) => [s, { error: e.message }]));
   }
-  return reads;
 }
 
 // 0.13.0: another patch is active during a check, so a true index may read 0. An older record's own
@@ -180,7 +180,7 @@ export async function checkOperation(device, record, { ownership, log = null, no
   const operation = await lockFor(ownership);
   let reads;
   try {
-    reads = await readAll(device, parts.map((p) => p.slot), log, logLabel);
+    reads = await readAll(device, parts.map((p) => p.slot), log, logLabel, ownership);
   } finally {
     operation.end();
   }
@@ -343,7 +343,7 @@ export async function resolveOperation(device, store, record, check, { decision,
   const operation = await lockFor(ownership);
   let reads;
   try {
-    reads = await readAll(device, check.slots.map((s) => s.slot), log);
+    reads = await readAll(device, check.slots.map((s) => s.slot), log, "Check and recover", ownership);
   } finally {
     operation.end();
   }

@@ -33,11 +33,8 @@ const BACKUP_OPEN = ["backups-patches", "backups-templates", "backups-history"];
 export const REGIONS = Object.freeze({
   "pedal-actions": ["pedal"], // Connect, Stop reading, backups of the pedal
   "read-compare": ["pedal"], // the result of reading the pedal again
-  scratch: ["pedal"], // bank-60 test tools (temporary): only when opened from More ▾ (UI-4)
   recovery: ["pedal"], // S3.1: unfinished operations found at start-up (read only; about the live pedal)
-  undo: ["pedal"], // Undo acts on the live pedal: Pedal tab only (brief 3.6), and only when there is something to undo
-  "engine-undo": ["pedal"], // S3.2 slice 4: Undo of the latest Copy/Move/Swap (patch or bank); same ownership rule as "undo"
-  "write-result": ["pedal"], // the result of a write
+  "engine-undo": ["pedal"], // Undo acts on the live pedal: Pedal tab only (brief 3.6), and only when there is something to undo
   findbar: ["pedal", "backups-patches"],
   selbar: ["pedal", "backups-patches"],
   banks: ["pedal", "backups-patches"],
@@ -79,17 +76,15 @@ export const tabOf = (place) => (place.startsWith("backups") ? "backups" : place
 /**
  * More ▾ for a place: the rare actions of that tab, then the general ones (log, What's coming, help).
  * @param {string} place
- * @param {{connected?: boolean, busy?: boolean, logShown?: boolean, testToolsShown?: boolean}} ctx
+ * @param {{connected?: boolean, busy?: boolean, logShown?: boolean}} ctx
  * @returns {{id: string, label: string, enabled: boolean, reason: string|null}[]}
  */
-export function moreItems(place, { connected = false, busy = false, logShown = false, testToolsShown = false } = {}) {
+export function moreItems(place, { connected = false, busy = false, logShown = false } = {}) {
   const item = (id, label, ok = true) => ({ id, label, enabled: ok === true, reason: ok === true ? null : ok });
   const own = [];
   const tab = tabOf(place);
   if (tab === "pedal") {
     own.push(item("read-again", "Read pedal again", busy ? "Wait for the current operation to finish" : connected || "Connect first"));
-    // Development scaffolding (brief section 4): out of the main screen, removable whole when S3 replaces it.
-    own.push(item("test-tools", testToolsShown ? "Hide test tools (bank 60)" : "Test tools (bank 60)"));
   }
   if (tab === "backups") own.push(item("compare-files", "Compare two backup files…"));
   return [

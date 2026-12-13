@@ -1,8 +1,7 @@
 // GP200 Librarian UI. Three places (UI-1): Pedal | Templates | Backups, each
 // showing only its own actions (src/core/places.js).
 // Phase 3 S1: the bank-card librarian view (read side);
-// Phase 2's Test tools (kept, under More ▾ since UI-4) still copy one patch into bank 60 only, with
-// confirmation, before-image, read-back verification and Undo. Everything else below can write any slot.
+// Phase 2's Test tools (bank 60) are retired in 0.15.0 (D5): every write goes through the operation engine.
 // Connect -> read all 256 slots -> show them by bank -> select -> back up,
 // or copy, move or swap a patch. The device's output is wrapped in the write
 // guard (src/core/write-guard.js): no code here can write a slot outside the
@@ -10,19 +9,19 @@
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { buildBackup, buildFullLibrarianBackup, buildTemplatesZip } from "../core/backup.js";
+import { backupFileName, buildBackup, buildFullLibrarianBackup, buildTemplatesZip } from "../core/backup.js";
 import { compareBackups, formatCompareReport, loadBackup } from "../core/compare.js";
-import { CopyError, describePlan, executeWrite, prepareCopy, prepareUndo } from "../core/copy.js";
 import { journalZip, planJournalZip } from "../core/journal.js";
 import { confirmPlan, executePlan } from "../core/executor.js";
 import { captureForPlan } from "../core/capture.js";
-import { buildPlan, formatPreview, OTHER_EDITORS_LINE, PlanError, previewPlan, UNSAVED_EDITS_WARNING } from "../core/plan.js";
+import { accurateCapture, trustedReads } from "../core/accurate-capture.js";
+import { buildPlan, formatPreview, OTHER_EDITORS_LINE, PlanError, previewPlan, restoreReadSeconds, restoreScope, restoreTimeLeft, UNSAVED_EDITS_WARNING } from "../core/plan.js";
 import { ROLE_BLOCK } from "../core/layout.js";
 import { GP200 } from "../core/device.js";
 import { actionsFor, PLANNED } from "../core/actions.js";
-import { openSource, prstForSlot } from "../core/backup-source.js";
+import { openSource, prstForSlot, restorableSlots, restoreRefusal } from "../core/backup-source.js";
 import { compareLines, compareMark, compareReportText, compareWithLive, describeCounts } from "../core/compare-live.js";
-import { backupSelectedLabel, describeBackupChoice } from "../core/backup-confirm.js";
+import { ACCURATE_BACKUP_LINE, backupSelectedLabel, describeBackupChoice } from "../core/backup-confirm.js";
 import { buildBankView, duplicateGroup, setActiveSlot } from "../core/bank-view.js";
 import { compareSnapshots, formatSnapshotCompare, isComplete, readAll, slotInfo, snapshotVerdicts } from "../core/library.js";
 import { interpretQuery, stepMatch } from "../core/search.js";
@@ -44,7 +43,7 @@ import {
 } from "../core/templates.js";
 import { classifyDumpDiff } from "../core/volatile.js";
 import { toHex } from "../core/sysex.js";
-import { isWritableSlot, SCRATCH_SLOTS, WRITABLE_SLOTS } from "../core/write-guard.js";
+import { isWritableSlot, WRITABLE_SLOTS } from "../core/write-guard.js";
 import { APP_NAME, APP_VERSION, BUILD } from "../version.js";
 import { DB_VERSION, inspectDb, librarianStores, readStorageSnapshot, setStorageGate } from "./store-idb.js";
 import { checkUnfinished, formatRecoverySummary, writeClearance } from "../core/operations.js";
@@ -60,7 +59,7 @@ import { createBankMap } from "./bank-map.js";
 import { applyLogUpdate, toggleLogLine } from "./log-panel.js";
 import { openMenu } from "./menus.js";
 import { renderSummary } from "./summary-panel.js";
-import { describeSave, saveFile } from "./save-file.js";
+import { describeSave, discardPicked, pickSaveFile, saveFile } from "./save-file.js";
 import { beforeImageDestination, describeFolderSave, FOLDER_DIALOG_ID, FOLDER_KEY, folderPermission, renewPermission, saveToFolder } from "./backup-folder.js";
 import { beforeImageVerified } from "../core/before-image-gate.js";
 import { integrityOf, integrityOk, verifyFollowUps } from "../core/read-integrity.js";
@@ -81,10 +80,8 @@ const state = {
   snapshots: [], // every read this session, oldest first
   lastReadCompare: "",
   lastFileCompare: "",
-  undo: null, // {dest, before, after, sourceSlot} from the last copy that sent a write (legacy Test tools)
   engineUndo: null, // S3.2 slice 4: the one operations-store record findUndoable() currently offers, or null
   writeMarks: new Map(), // slot -> "written" | "write-failed"
-  autoConfirm: false, // demo switch only
 };
 // O2: the demo pedal and the real pedal never share storage (history, templates, settings).
 const stores = librarianStores({ demo: DEMO });
@@ -213,7 +210,6 @@ const ui = {
   backupSub: "patches", // inside a Full Librarian backup: "patches" | "templates" | "history"
   scroll: {}, // per tab: the page scroll position to return to
   logShown: false, // the log panel (More ▾ → Show log)
-  testToolsShown: false, // the bank-60 test tools (More ▾ → Test tools), Pedal tab only
   mode: "live", // the bank view's source: "live" or "backup" (the read-only Backup Browser)
   backupSource: null, // the open backup (src/core/backup-source.js), read only
   diffOnly: false, // the open backup: show only the banks that differ from the pedal
@@ -669,40 +665,27 @@ function updateButtons() {
     $(b).title = problem ?? "";
   }
   $("btn-sel-swap").disabled = !DEMO || !canAct;
+  // 0.15.0 stage 3: Restore selected, in the Backup Browser only.
+  const src = ui.mode === "backup" ? ui.backupSource : null;
+  const restoreWhy = !src ? "" : restoreRefusal(src) ?? selection.list().map((s) => restoreRefusal(src, s) && `${slotToDisplayLabel(s)}: ${restoreRefusal(src, s)}`).find(Boolean) ??
+    (!state.connected ? "Connect first" : "");
+  $("btn-sel-restore").hidden = !src;
+  $("btn-sel-restore").disabled = !src || state.busy || selection.size === 0 || !!restoreWhy;
+  $("btn-sel-restore").title = restoreWhy;
   $("btn-sel-swap").title = !DEMO ? "Demo mode only, for now" : "";
   // V4 Option A: one patch's actions are in the patch panel; the bar keeps Back up and Clear
   for (const b of ["btn-sel-copy", "btn-sel-move", "btn-sel-swap"]) $(b).hidden = selection.size < 2;
-  $("btn-cancel").hidden = !state.busy;
+  $("btn-cancel").hidden = !state.busy || !!state.restoring;
+  // Beside the progress message, not in the header: a restore runs from the Backups tab, which hides the header's actions.
+  $("btn-stop-restore").hidden = !state.restoring;
+  $("progress-row").classList.toggle("restoring", !!state.restoring);
   // S3.1 slice 6: Check and recover reads the pedal, so it needs the connection (and is idle-only).
   $("btn-recovery-check").disabled = state.busy || !state.connected;
   $("btn-recovery-check").title = state.connected ? "" : "Connect first: the pedal is read before anything is decided";
-  const one = selection.size === 1 ? selection.list()[0] : null;
-  // While a backup is shown the Scratch tools are disabled: their selection is the live one.
-  $("btn-copy").disabled = ui.mode !== "live" || state.busy || !state.connected || !snap || one === null;
-  $("btn-undo").disabled = ui.mode !== "live" || state.busy || !state.connected || !state.undo;
-  renderUndo();
   // S3.2 slice 4: Undo of the latest Copy/Move/Swap (patch or bank). E1: on the real pedal, state.engineUndo
   // is only ever a single-patch Copy, Move or Swap (refreshEngineUndo).
   $("btn-engine-undo").disabled = ui.mode !== "live" || state.busy || !state.connected || !state.engineUndo;
   renderEngineUndo();
-  $("copy-source").textContent = one === null
-    ? (selection.size ? "Select exactly one patch to copy" : "Select one patch to copy")
-    : `${slotToDisplayLabel(one)} "${slotInfo(snap, one).name ?? "?"}"`;
-}
-
-/**
- * Contextual Undo (UI-4, brief 3.6): on the Pedal tab, worded for the operation,
- * and hidden when there is nothing to undo. Only the most recent copy can be undone.
- */
-function renderUndo() {
-  const u = state.undo;
-  $("undo-bar").hidden = !u;
-  const btn = $("btn-undo");
-  btn.textContent = u ? `Undo copy to ${slotToDisplayLabel(u.dest)}` : "Undo last copy";
-  if (!u) return;
-  const was = u.before ? displayName(u.before) : "";
-  $("undo-text").textContent = `Your last copy changed ${slotToDisplayLabel(u.dest)}. Undo puts back what was there before` +
-    (was ? ` ("${was}")` : "") + "." + (!state.connected ? " Connect first." : state.busy ? " Wait for the current operation to finish." : "");
 }
 
 /**
@@ -979,12 +962,12 @@ const TXT = { mime: "text/plain", ext: ".txt" };
  * the outcome.
  * @returns {Promise<import("./save-file.js").SaveResult>}
  */
-async function saveConfirmed(what, bytes, fileName, { mime, ext, description, fallback = (n, blob) => downloadBlob(n, blob), offerRetry = true }) {
+async function saveConfirmed(what, bytes, fileName, { mime, ext, description, fallback = (n, blob) => downloadBlob(n, blob), offerRetry = true, picked = null }) {
   const onAttemptFailed = (a) => log.warn(`${what}: save attempt ${a.attempt} of ${a.of} (${a.name}) failed at the ${a.step} step` +
     `${a.errorName ? ` (${a.errorName})` : ""}: ${a.error}` +
     (a.retryInMs != null ? `; retrying the same file in ${a.retryInMs / 1000} s` : a.unusable ? `; not retried: ${a.unusable}` : ""));
   for (let dialogs = 1; ; dialogs++) {
-    const r = await saveFile(bytes, fileName, { description, mime, ext, fallback, onAttemptFailed });
+    const r = await saveFile(bytes, fileName, { description, mime, ext, fallback, onAttemptFailed, picked: dialogs === 1 ? picked : null });
     const line = describeSave(what, r);
     if (r.status === "confirmed") log.info(line, { keep: true });
     else if (r.status === "failed") log.error(line);
@@ -1030,28 +1013,118 @@ async function ensureReadIntegrity(snap, what, { quiet = false } = {}) {
   return false;
 }
 
+/**
+ * 0.15.0: a fresh ordinary read of all 256 slots (kept as the latest read), then the accurate capture of `slots`
+ * (core/accurate-capture.js): the snapshot a backup is built from, or null with the reason on the status line.
+ */
+async function accurateSnapshot(what, slots) {
+  if (!state.device || !state.connected || state.busy) {
+    setStatus(`${what} NOT made: it reads the pedal, which must be connected and idle. Nothing was saved.`, "err");
+    return null;
+  }
+  state.busy = true;
+  updateButtons();
+  let base;
+  try {
+    setStatus(`${what}: reading the pedal…`);
+    base = await readAll(state.device, { log, readNumber: state.snapshots.length + 1, onProgress: ({ done, total }) => setProgress(done, total) });
+  } catch (e) {
+    setStatus(`${what} NOT made: reading the pedal failed (${e.message}). Nothing was saved.`, "err");
+    return null;
+  } finally {
+    state.busy = false;
+    setProgress(0, 0);
+    updateButtons();
+  }
+  state.snapshots.push(base);
+  refreshView();
+  if (!isComplete(base)) {
+    setStatus(`${what} NOT made: ${256 - base.dumps.filter(Boolean).length} patch(es) could not be read. Nothing was saved. Read the pedal again (More ▾), then try again.`, "err");
+    return null;
+  }
+  if (!(await ensureReadIntegrity(base, what))) return null;
+  state.busy = true;
+  updateButtons();
+  try {
+    const r = await accurateCapture(state.device, base.dumps, {
+      targets: slots, ownership, log,
+      onProgress: (done, total) => {
+        setProgress(done, total);
+        setStatus(`${what}: the pedal is switching patches to read every control assignment exactly (${done} of ${total})…`);
+      },
+    });
+    base.accurateDumps = new Map(r.dumps); // T3: the live read keeps the captured slots' true bytes, for comparisons only
+    return { ...base, dumps: base.dumps.map((d, s) => r.dumps.get(s) ?? d), capture: r.provenance, accurate: new Set(r.dumps.keys()) };
+  } catch (e) {
+    setStatus(`${what} NOT made: ${e.message.replace(/ Nothing was written\.$/, "")} Nothing was saved, and nothing was written to the pedal.`, "err");
+    return null;
+  } finally {
+    state.busy = false;
+    setProgress(0, 0);
+    updateButtons();
+  }
+}
+
+/**
+ * 0.15.0 (S0-1): a backup from the pedal opens its save dialog straight after the confirmation click, before the
+ * read and capture (about 15 s), because Chrome refuses the dialog once the click's activation has expired.
+ * @returns {Promise<object|null>} the picked file (or the download fallback), or null: cancelled or failed, said on the status line
+ */
+async function pickBackupFile(name, description) {
+  const p = await pickSaveFile(name, { ...ZIP, description });
+  if (p.status === "cancelled") {
+    log.info("Backup cancelled in the save dialog: nothing was saved, and the pedal was not read", { keep: true }); // kept: S1 found it dropped by the log cap
+    setStatus("Backup cancelled. Nothing was saved, and the pedal was not read.");
+  }
+  else if (p.status === "failed") {
+    log.error(`Backup: ${p.error}`);
+    setStatus(`Backup NOT made: ${p.error}. Nothing was read or saved.`, "err");
+  }
+  return p.status === "picked" || p.status === "download" ? p : null;
+}
+
+/** A backup or write stopped after its file was picked: remove the still-empty file, so no 0-byte backup is left. */
+async function dropPicked(picked) {
+  if (!picked?.handle) return;
+  const r = await discardPicked(picked);
+  if (r === "removed") log.info(`The empty file ${picked.handle.name} was removed (nothing was saved in it)`);
+  else if (r === "not-removed") log.warn(`The empty file ${picked.handle.name} could not be removed; delete it by hand, it is not a backup`);
+}
+
+/** Where the pedal ended after an accurate backup. */
+const endedLine = (c) => (c.endedOn ? (c.activeAtStart ? `The pedal is back on ${c.endedOn}.` : `The pedal is now on ${c.endedOn}.`) : "");
+
 async function backup(slots) {
   const snap = latest();
   if (!snap) return;
-  if (!(await ensureReadIntegrity(snap, "Backup"))) return;
-  const b = buildBackup(snap, slots, {
-    skeleton, portName: state.midi?.inputName ?? null, identityReply: state.device?.identityReply ?? null, demo: DEMO,
-  });
-  if (!b.included.length) {
+  const lv = liveView();
+  const included = slots.filter((s) => snap.dumps[s]);
+  const missing = slots.filter((s) => !snap.dumps[s]);
+  if (!included.length) {
     setStatus("Nothing to back up: none of those slots were read.", "err");
     return;
   }
-  const lv = liveView();
-  if (!(await confirmBackup(b.included.map((s) => ({ slot: s, name: slotNameText(lv.slots[s]) })), { missing: b.missing, missingWhy: "could not be read" }))) {
+  if (!(await confirmBackup(included.map((s) => ({ slot: s, name: slotNameText(lv.slots[s]) })), { missing, missingWhy: "could not be read", fromPedal: true }))) {
     setStatus("Backup cancelled. Nothing was saved.");
     return;
   }
-  log.info(`Backup ${b.fileName}: ${b.included.length} slot(s) from read #${snap.readNumber}` +
-    (b.missing.length ? `; NOT included (unreadable): ${b.missing.map(slotToDisplayLabel).join(", ")}` : ""));
-  const r = await saveConfirmed("Backup", b.bytes, b.fileName, { ...ZIP, description: "GP200 Librarian backup" });
-  setStatus(`${describeSave("Backup", r)} (${b.included.length} patch${b.included.length === 1 ? "" : "es"})` +
-    (b.missing.length ? `. WARNING: ${b.missing.length} unreadable slot(s) are missing from it.` : "."),
-  b.missing.length ? "err" : saveKind(r));
+  const now = new Date();
+  const picked = await pickBackupFile(backupFileName(slots, included, { readNumber: state.snapshots.length + 1, now, demo: DEMO }), "GP200 Librarian backup");
+  if (!picked) return;
+  const acc = await accurateSnapshot("Backup", included);
+  if (!acc) {
+    await dropPicked(picked);
+    return;
+  }
+  const b = buildBackup(acc, included, {
+    skeleton, now, portName: state.midi?.inputName ?? null, identityReply: state.device?.identityReply ?? null, demo: DEMO,
+  });
+  log.info(`Backup ${b.fileName}: ${b.included.length} slot(s), accurate, from read #${acc.readNumber}` +
+    (missing.length ? `; NOT included (unreadable): ${missing.map(slotToDisplayLabel).join(", ")}` : ""));
+  const r = await saveConfirmed("Backup", b.bytes, b.fileName, { ...ZIP, description: "GP200 Librarian backup", picked });
+  setStatus(`${describeSave("Backup", r)} (${b.included.length} patch${b.included.length === 1 ? "" : "es"}, accurate)` +
+    (missing.length ? `. WARNING: ${missing.length} unreadable slot(s) are missing from it.` : ".") + ` ${endedLine(acc.capture)}`,
+  missing.length ? "err" : saveKind(r));
 }
 
 /** A patch's name for lists: its name, "unused", or "(no name)". */
@@ -1097,10 +1170,40 @@ const folderNote = (saved) => (saved?.method === "folder" ? ` Automatic backup s
  * (0.7.1), then the save dialog as before. Fails closed: null (nothing may be written) unless the file
  * was saved AND verified (beforeImageVerified); the user may only try saving again.
  */
-async function saveOperationBeforeImage(what, plan, z) {
+/**
+ * 0.15.0 stage 2 (T4): where the automatic backup goes, decided straight after the confirmation click, before the
+ * capture (Chrome refuses the save dialog and the folder permission once the click's activation has expired, about
+ * 5 s; S0-1). The backup folder if it is set and allowed (asked now if needed); otherwise the save dialog, now, with
+ * the file's name. Returns null when the user cancels the dialog (nothing is read or written), else the destination.
+ */
+async function beforeImageTarget(what, plan, now) {
+  const dir = await backupFolder();
+  if (dir) {
+    let perm = await folderPermission(dir);
+    if (perm !== "granted") perm = await renewPermission(dir);
+    if (perm === "granted") return { dir };
+    log.warn(`Automatic backup for ${what}: the backup folder ${dir.name} is not allowed (${perm}); the save dialog opens instead`);
+  }
+  const picked = await pickSaveFile(planJournalZip(plan, { skeleton, title: what, now }).fileName,
+    { ...ZIP, description: "GP200 Librarian automatic backup" });
+  if (picked.status === "cancelled") {
+    log.info(`${what}: cancelled in the save dialog for the automatic backup; nothing was read or written`, { keep: true });
+    setStatus(`${what}: cancelled. Nothing was written (no backup file chosen).`);
+    return null;
+  }
+  if (picked.status === "failed") {
+    log.warn(`Automatic backup for ${what}: ${picked.error}; it will be asked again after the reads`);
+    return {};
+  }
+  return { picked };
+}
+
+async function saveOperationBeforeImage(what, plan, z, target = {}) {
   const label = `Automatic backup for ${what}`;
   const saveIt = () => saveConfirmed(label, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian automatic backup", offerRetry: false });
-  let saved = await saveToBackupFolder(label, z);
+  let saved = target.picked
+    ? await saveConfirmed(label, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian automatic backup", offerRetry: false, picked: target.picked })
+    : await saveToBackupFolder(label, z);
   if (!beforeImageVerified(saved, z.bytes)) saved = await saveIt();
   while (!beforeImageVerified(saved, z.bytes)) {
     const choice = await askBeforeImageRetry(plan.steps.map((s) => s.label).join(", "), describeSave(label, saved));
@@ -1188,218 +1291,24 @@ function askBeforeImageRetry(slotLabel, saveLine) {
   });
 }
 
-// ---- copy to scratch / undo (Phase 2) ------------------------------------------
-
-/** Show the plan; resolve true only if the user ticks the overwrite box and clicks the write button. */
-function askConfirm(plan) {
-  const { title, lines } = describePlan(plan);
-  const d = slotToDisplayLabel(plan.dest.slot);
-  $("write-title").textContent = title;
-  $("write-lines").replaceChildren(...lines.map((l) => Object.assign(document.createElement("li"), { textContent: l })));
-  $("write-ack-text").textContent = `I understand that ${d} "${plan.dest.name}" will be overwritten.`;
-  const ack = $("chk-write-ack");
-  const go = $("btn-write-go");
-  ack.checked = false;
-  go.disabled = true;
-  go.textContent = plan.op === "copy" ? `Overwrite ${d} now` : `Restore ${d} now`;
-  const dlg = $("dlg-write");
-  return new Promise((resolve) => {
-    const onAck = () => { go.disabled = !ack.checked; };
-    const onGo = () => { if (ack.checked) dlg.close("go"); };
-    const onClose = () => {
-      ack.removeEventListener("change", onAck);
-      go.removeEventListener("click", onGo);
-      dlg.removeEventListener("close", onClose);
-      resolve(dlg.returnValue === "go" && ack.checked);
-    };
-    ack.addEventListener("change", onAck);
-    go.addEventListener("click", onGo);
-    dlg.addEventListener("close", onClose);
-    dlg.returnValue = "";
-    dlg.showModal();
-  });
-}
-
 /** After a write, the grid shows what the pedal now holds (from the read-back). */
-function updateSnapshotSlot(slot, dump) {
+function updateSnapshotSlot(slot, dump, { exact = false } = {}) {
   const snap = latest();
   if (!snap || !dump) return;
   snap.dumps[slot] = Uint8Array.from(dump);
+  // An executor's read-back is exact: it is made with the written slot itself active (selected after the upload).
+  if (exact) (snap.accurateDumps ??= new Map()).set(slot, Uint8Array.from(dump));
+  else snap.accurateDumps?.delete(slot);
   snap.edited = [...new Set([...(snap.edited ?? []), slot])];
-}
-
-async function startCopy() {
-  if (state.busy || !state.device || selection.size !== 1) return;
-  const source = selection.list()[0];
-  const dest = Number($("sel-dest").value);
-  await runWrite(`Copy ${slotToDisplayLabel(source)} -> ${slotToDisplayLabel(dest)}`,
-    () => prepareCopy(state.device, source, dest, { log }), [dest]);
-}
-
-async function startUndo() {
-  if (state.busy || !state.device || !state.undo) return;
-  await runWrite(`Undo on ${slotToDisplayLabel(state.undo.dest)}`, () => prepareUndo(state.device, state.undo, { log }), [state.undo.dest]);
-}
-
-const STEP_TEXT = {
-  journal: "saving the before-image",
-  recheck: "checking nothing changed since you confirmed",
-  write: "WRITING (about 2 s; leave the pedal alone)",
-  verify: "reading back to verify",
-  "end-state": "end-state check",
-};
-
-async function runWrite(what, prepare, slots) {
-  state.busy = true;
-  updateButtons();
-  // S3.1 slice 6: an unfinished operation blocks its slots until Check and recover resolves it;
-  // an unreadable operation history blocks every write (fail closed).
-  const clear = await writeClearance(operationsStore, journal, slots);
-  if (!clear.ok) {
-    log.warn(`${what}: refused: ${clear.message}`);
-    setStatus(`${what}: ${clear.message}`, "err");
-    state.busy = false;
-    updateButtons();
-    return;
-  }
-  setStatus(`${what}: reading the slots involved…`);
-  let plan;
-  try {
-    plan = await prepare();
-  } catch (e) {
-    state.busy = false;
-    updateButtons();
-    const msg = e instanceof CopyError ? e.message : `could not prepare: ${e.message}`;
-    log.warn(`${what}: ${msg}`);
-    setStatus(`${what}: ${msg}`, "err");
-    return;
-  }
-  const confirmed = DEMO && state.autoConfirm ? true : await askConfirm(plan);
-  if (!confirmed) {
-    log.info(`${what}: cancelled at the confirmation; nothing written`);
-    setStatus(`${what}: cancelled. Nothing was written.`);
-    state.busy = false;
-    updateButtons();
-    return;
-  }
-  const d = slotToDisplayLabel(plan.dest.slot);
-  log.info(`${what}: confirmed by the user: ${describePlan(plan).title}`);
-  // The before-image file comes first, before anything but reads is sent. It FAILS CLOSED
-  // (O1, 2026-10-17): nothing is written unless the file was saved and verified on disk
-  // (read back, size and SHA-256 of these exact bytes; beforeImageVerified). The IndexedDB
-  // journal (executeWrite) stays the second, independent gate. Only the demo pedal's
-  // auto-confirm switch (DEMO: the fake pedal, never MIDI) skips the save dialog.
-  const z = journalZip(plan, { skeleton });
-  const demoAuto = DEMO && state.autoConfirm;
-  const saveBeforeImage = () => saveConfirmed(`Before-image of ${d}`, z.bytes, z.fileName, { ...ZIP, description: "GP200 Librarian before-image", offerRetry: false });
-  let saved = demoAuto
-    ? (downloadBlob(z.fileName, new Blob([z.bytes], { type: ZIP.mime })), { status: "unconfirmed", method: "download", name: z.fileName, bytes: z.bytes.length })
-    : await saveBeforeImage();
-  // Not verified: the user may try saving again (a new save dialog), or (default) write nothing.
-  while (!demoAuto && !beforeImageVerified(saved, z.bytes)) {
-    const choice = await askBeforeImageRetry(d, describeSave(`Before-image of ${d}`, saved));
-    if (choice === "retry") {
-      saved = await saveBeforeImage();
-      continue;
-    }
-    log.info(`${what}: not written: the before-image file was not saved and verified`);
-    setStatus(`${what}: cancelled. Nothing was written (no verified before-image file).`);
-    state.busy = false;
-    updateButtons();
-    return;
-  }
-  if (!demoAuto && !beforeImageVerified(saved, z.bytes)) throw new Error("before-image gate: unreachable"); // fail closed
-  // S3.1 slice 5: the operation lock (only the tab that controls the pedal), then the screen
-  // wake lock. The wake lock is only a convenience: its failure is shown and changes nothing else.
-  let operation;
-  try {
-    operation = await ownership.beginOperation();
-  } catch (e) {
-    log.warn(`${what}: not written: ${e.message}`);
-    setStatus(`${what}: ${e.message} Nothing was written.`, "err");
-    state.busy = false;
-    updateButtons();
-    return;
-  }
-  const wake = await requestWakeLock(globalThis.navigator?.wakeLock, log);
-  const wakeNote = wake.held ? "" : ` ${OWNERSHIP_TEXT.wakeUnavailable}`;
-  let result;
-  try {
-    result = await executeWrite(state.device, plan, {
-      journal, log, onStep: (step) => setStatus(`${what}: ${STEP_TEXT[step] ?? step}…${wakeNote}`),
-    });
-  } catch (e) {
-    state.busy = false;
-    updateButtons();
-    const msg = e instanceof CopyError ? e.message : `failed: ${e.message}`;
-    log.error(`${what}: ${msg}`);
-    setStatus(`${what}: ${msg}`, "err");
-    showWriteResult({ aborted: msg, what });
-    return;
-  } finally {
-    operation.end();
-    await wake.release();
-  }
-  if (result.verify?.readBack) updateSnapshotSlot(plan.dest.slot, result.verify.readBack);
-  state.writeMarks.set(plan.dest.slot, result.ok ? "written" : "write-failed");
-  if (plan.op === "copy") state.undo = result.undo?.after ? result.undo : null;
-  else if (result.ok) state.undo = null; // the original is back
-  state.busy = false;
-  refreshView();
-  showWriteResult({ result, what });
-  setStatus(result.ok ? `${what}: VERIFIED.` : `${what}: NOT VERIFIED. See the red panel and the log.`, result.ok ? "ok" : "err");
-}
-
-function showWriteResult({ result = null, aborted = null, what }) {
-  const box = $("write-result");
-  box.hidden = false;
-  const L = [];
-  // U-H3-2: a short headline; the technical detail under Details (open when it did not verify).
-  if (aborted) {
-    box.className = "result diff";
-    $("write-result-title").textContent = `${what}: stopped before writing. ${aborted}`;
-  } else {
-    const p = result.plan;
-    const d = slotToDisplayLabel(p.dest.slot);
-    box.className = `result ${result.ok ? "match" : "diff"}`;
-    $("write-result-title").textContent = result.ok
-      ? (p.op === "copy"
-        ? `Copied ${slotToDisplayLabel(p.source.slot)} "${p.source.name}" to ${d}, and checked it on the pedal.`
-        : `${d} is back to "${p.write.name}", checked on the pedal.`)
-      : `NOT VERIFIED: the ${p.op} to ${d} could NOT be confirmed. Do not assume it worked.`;
-    L.push(result.ok ? `VERIFIED: ${d} was read back and checked (PATCH CONTENT).` : `NOT VERIFIED: the ${p.op} to ${d}.`);
-    L.push(describePlan(p).title);
-    if (result.error) L.push(`The write failed part-way: ${result.error}`);
-    if (result.verify) {
-      const v = result.verify;
-      L.push(`Read-back: ${v.ok ? "PATCH CONTENT identical to the expected patch" : "PATCH CONTENT DIFFERENT"} ` +
-        `(${v.reads} read(s)${v.matchedLate ? ", matched only on a re-read" : ""}${v.ok ? "" : `, ${v.consistency}`}).`);
-      if (v.diff) {
-        L.push(`Read-volatile differences (documented, not patch content): ${v.diff.volatile.length} byte(s).`);
-        for (const x of v.diff.content) {
-          L.push(`  PATCH CONTENT file 0x${x.off.toString(16)} ${x.what}: expected ${x.a?.toString(16)}, read ${x.b?.toString(16)}`);
-        }
-      }
-    }
-    if (result.endState) {
-      const src = result.endState.sourceUnchanged;
-      L.push(`End state: source ${src === null ? "n/a" : src ? "unchanged" : "CHANGED"}, ` +
-        `${d} ${result.endState.destVerified ? "still verifies" : "does NOT verify"}.`);
-      for (const pr of result.endState.problems) L.push(`  ${pr}`);
-    }
-    if (p.op === "copy" && state.undo) L.push(`Undo is available: it restores ${d} to "${p.dest.name}".`);
-  }
-  $("write-result-text").textContent = L.join("\n");
-  $("write-result-details").hidden = !L.length;
-  $("write-result-details").open = !aborted && !result.ok;
 }
 
 // ---- Backup Browser (Phase 3 S2): strictly read-only -------------------------
 // A backup is shown in the same bank layout, clearly marked as a backup. It is
 // read into memory once; the app holds no writable handle to the file, and
 // every export makes a NEW file. Nothing here reads from or writes to the
-// pedal: a backup is itself the immutable source (decision 2). Restore to
-// the pedal is planned (More ▾ → What's coming), not in any menu.
+// pedal: a backup is itself the immutable source (decision 2). 0.15.0 stage 3:
+// the one exception is Restore (an accurate backup's patches to their own slots),
+// through runOperation's full write sequence; the file itself is still never written.
 const viewState = { live: null, backup: null }; // the view not on screen, kept aside
 
 const freshCtx = (view) => ({ view, search: null, focus: null, summarySlot: null, summaryOpen: false, group: null, sel: [], anchor: null, compare: null });
@@ -1474,14 +1383,6 @@ function renderPlaces() {
   document.body.classList.toggle("view-backup", ui.tab === "backups" && !!ui.backupSource);
   $("logbox").hidden = !ui.logShown;
   $("btn-strip-log").setAttribute("aria-expanded", ui.logShown ? "true" : "false");
-  $("scratch").hidden = !ui.testToolsShown;
-}
-
-/** Show or hide the bank-60 test tools (More ▾, Pedal tab only). */
-function setTestTools(on) {
-  ui.testToolsShown = on;
-  renderPlaces();
-  if (on) $("scratch").scrollIntoView({ block: "nearest" });
 }
 
 function renderModeChrome() {
@@ -1507,8 +1408,14 @@ function renderModeChrome() {
     det.setAttribute("aria-expanded", ui.bannerDetails ? "true" : "false");
     const another = small("btn-open-another", "", () => $("open-backup-file").click(), "Open another backup or .prst file");
     another.append(el("span", "", "Open"), el("span", "wide-only", " another file"), "…");
+    // 0.15.0 stage 3: the whole backup back on the pedal (every exact copy, each in its own slot).
+    const all = restorableSlots(src);
+    const why = restoreRefusal(src) ?? (!all.length ? "Nothing in this backup can be restored" : !state.connected ? "Connect first" : state.busy ? "Wait for the current operation" : "");
+    const restoreAll = small("btn-restore-all", "Restore all…", () => restoreSlots(all),
+      why || `Put the backup's ${all.length} patches back on the pedal, each in its own slot; identical ones are skipped`);
+    restoreAll.disabled = !!why;
     head.append(el("strong", "bb-title", `${kind}: ${src.fileName}`), el("span", "bb-note", "not your pedal · read only"), det,
-      another, small("btn-close-backup", "Close", closeBackup, "Close this backup (the file is not changed)"));
+      another, restoreAll, small("btn-close-backup", "Close", closeBackup, "Close this backup (the file is not changed)"));
     banner.append(head);
     // The comparison with the pedal (U6): made automatically from the latest complete read of this
     // session. It never reads the pedal or sends anything to it; without a complete read it only says so.
@@ -1633,7 +1540,9 @@ function renderBackupParts() {
 function computeCompare() {
   const live = latest();
   if (ui.mode !== "backup" || !live || !isComplete(live) || !ui.backupSource) return null;
-  const c = { liveRead: live.readNumber, result: compareWithLive(ui.backupSource, ui.view, live, liveView()) };
+  // T3: slots captured by the latest accurate backup are compared by their true bytes (marked accurate).
+  const exact = live.accurateDumps?.size ? { ...live, dumps: live.dumps.map((d, s) => live.accurateDumps.get(s) ?? d), accurate: new Set(live.accurateDumps.keys()) } : live;
+  const c = { liveRead: live.readNumber, result: compareWithLive(ui.backupSource, ui.view, exact, liveView()) };
   const key = `${ui.backupSource.fileSha256}:${live.readNumber}`;
   if (ui.compareLogged !== key) {
     ui.compareLogged = key;
@@ -1756,6 +1665,8 @@ function backupSnap(src, { rawOnly = false } = {}) {
   return {
     readNumber: src.readNumber ?? 0, startedAt: src.startedAt, errors: new Map(), state: src.state,
     dumps: rawOnly ? src.dumps.map((d, s) => (src.provenance[s] === "raw" ? d : null)) : src.dumps,
+    // 0.15.0: a backup made from an accurate backup stays accurate (its exact copies are the same bytes).
+    ...(src.info?.accurate ? { capture: src.info.capture, accurate: new Set(src.dumps.flatMap((d, s) => (d && src.provenance[s] === "raw" ? [s] : []))) } : {}),
   };
 }
 
@@ -1776,7 +1687,7 @@ function renderBackupSummary(slot) {
   if (m.length) s.matchText = `Same patch also: ${m.join("; ")}.`;
   const fromPrst = src.provenance[slot] === "prst";
   if (s.read) s.exactHint = fromPrst ? "This slot came from a .prst file, so there is no exact copy of it in this backup." : exactHint(slot);
-  renderSummary($("summary-body"), s, actionsFor("backup-patch", { present: !!src.dumps[slot], fromPrst }),
+  renderSummary($("summary-body"), s, actionsFor("backup-patch", restoreCtx(src, slot)),
     (id) => doBackupAction(id, slot), onGroup, { kinds: [...new Set(ui.view.slots[slot].irNam.map((d) => d.kind))] });
 }
 
@@ -1785,16 +1696,25 @@ function onBackupMenu(kind, id, anchor) {
   if (kind === "patch") {
     const s = ui.view.slots[id];
     openMenu(anchor, `Backup ${s.label}${s.read ? ` · ${s.unused ? "unused" : s.name || "(no name)"}` : " · not in this backup"}`,
-      actionsFor("backup-patch", { present: !!src.dumps[id], fromPrst: src.provenance[id] === "prst" }), (a) => doBackupAction(a, id));
+      actionsFor("backup-patch", restoreCtx(src, id)), (a) => doBackupAction(a, id));
   } else {
     const b = ui.view.banks[id - 1];
     // The Backup Browser is read-only: no bank write actions.
     const read = actionsFor("bank", { anyRead: b.anyRead }).filter((a) => a.id === "select-bank" || a.id === "backup-bank");
-    openMenu(anchor, `Backup bank ${id}`, read, (a) => {
+    const slots = bankSlots(id).filter((s) => src.provenance[s] === "raw");
+    const restore = actionsFor("backup-bank", { present: slots.length > 0, restoreBlock: restoreRefusal(src), connected: state.connected, busy: state.busy });
+    openMenu(anchor, `Backup bank ${id}`, [...read, ...restore], (a) => {
       if (a === "select-bank") doAction(a, "bank", id);
       else if (a === "backup-bank") extractFromBackup(bankSlots(id));
+      else if (a === "backup-restore-bank") restoreSlots(slots);
     });
   }
+}
+
+/** The context for a backup patch's actions: present, from a .prst, and whether it can be restored now. */
+function restoreCtx(src, slot) {
+  return { present: !!src.dumps[slot], fromPrst: src.provenance[slot] === "prst", restoreBlock: restoreRefusal(src, slot),
+    connected: state.connected, busy: state.busy };
 }
 
 async function doBackupAction(id, slot) {
@@ -1806,6 +1726,9 @@ async function doBackupAction(id, slot) {
       ui.focus = slot;
       renderGrid();
       openSummary(slot);
+      break;
+    case "backup-restore":
+      await restoreSlots([slot]);
       break;
     case "backup-export-prst":
       // The backup is the source: no pedal read (decision 2).
@@ -1863,12 +1786,29 @@ async function extractFromBackup(slots) {
 // ---- Full Librarian backup (Phase 3 S2) ----------------------------------------
 /** Everything the Librarian owns: the latest complete read + templates + journal (archive) + settings. */
 async function backupFull() {
-  const snap = latest();
-  if (!snap || !isComplete(snap)) {
-    setStatus("Back up… needs a complete read of all 256 patches. Connect first, or read the pedal again (More ▾).", "err");
+  if (!latest()) {
+    setStatus("Back up… needs the pedal: connect first.", "err");
     return;
   }
-  if (!(await ensureReadIntegrity(snap, "Backup"))) return;
+  const go = await askChoice({
+    title: "Back up all 256 patches?",
+    message: [ACCURATE_BACKUP_LINE, "The backup also holds your templates and history. Next, you choose where to save it."],
+    choices: [{ value: "save", label: "Back up…", primary: true, focus: true }, { value: "cancel", label: "Cancel" }],
+  });
+  if (go !== "save") {
+    setStatus("Backup cancelled. Nothing was saved.");
+    return;
+  }
+  const all = [...Array(256).keys()];
+  const now = new Date();
+  const picked = await pickBackupFile(backupFileName(all, all, { kind: "full-librarian", readNumber: state.snapshots.length + 1, now, demo: DEMO }),
+    "GP200 Librarian full backup");
+  if (!picked) return;
+  const snap = await accurateSnapshot("Backup", all);
+  if (!snap) {
+    await dropPicked(picked);
+    return;
+  }
   await loadTemplates();
   let journalEntries = [];
   try {
@@ -1890,21 +1830,22 @@ async function backupFull() {
   let b;
   try {
     b = buildFullLibrarianBackup(snap, {
-      skeleton, portName: state.midi?.inputName ?? null, identityReply: state.device?.identityReply ?? null, demo: DEMO,
+      skeleton, now, portName: state.midi?.inputName ?? null, identityReply: state.device?.identityReply ?? null, demo: DEMO,
       templateFiles: tplUi.list.map((t) => ({ id: t.id, bytes: templateFile(t).bytes })), journal: journalEntries,
       journalNotes: { pedalKind: stores.pedalKind, counts: hist.counts, excluded: hist.excluded },
       settings: { stored }, // V2: no longer the banks 1-32 setting (removed); older backups that carry it load unchanged
     });
   } catch (e) {
-    setStatus(`Backup NOT made: ${e.message}`, "err");
+    await dropPicked(picked);
+    setStatus(`Backup NOT made: ${e.message}. Nothing was saved.`, "err");
     return;
   }
   log.info(`Full Librarian backup ${b.fileName}: read #${snap.readNumber}, ${tplUi.list.length} template(s), ` +
     `${journalEntries.length} journal entr${journalEntries.length === 1 ? "y" : "ies"} (archive)`, { keep: true });
-  const r = await saveConfirmed("Backup", b.bytes, b.fileName, { ...ZIP, description: "GP200 Librarian full backup" });
+  const r = await saveConfirmed("Backup", b.bytes, b.fileName, { ...ZIP, description: "GP200 Librarian full backup", picked });
   setStatus(`${describeSave("Backup", r)} (all 256 patches, ${tplUi.list.length} template${tplUi.list.length === 1 ? "" : "s"}, ` +
     `${journalEntries.length} history entr${journalEntries.length === 1 ? "y" : "ies"}` +
-    `${hist.excluded.length ? `; ${hist.excluded.length} demo entr${hist.excluded.length === 1 ? "y" : "ies"} left out` : ""}).`, saveKind(r));
+    `${hist.excluded.length ? `; ${hist.excluded.length} demo entr${hist.excluded.length === 1 ? "y" : "ies"} left out` : ""}; accurate). ${endedLine(snap.capture)}`, saveKind(r));
 }
 
 async function importArchiveTemplates() {
@@ -2093,13 +2034,22 @@ async function recoveryWrite(record, check, kind) {
     tick: preview.tickBox,
     choices: [{ value: "go", label: preview.confirmLabel, write: true }, { value: "cancel", label: "Cancel", focus: true }] });
   if (go !== "go") { setStatus(`${what}: cancelled. Nothing was written.`); return; }
+  const now = new Date();
+  const target = await beforeImageTarget(what, plan, now); // at the click: Chrome needs it there
+  if (!target) return;
   plan = await captureConfirmed(what, plan, (reads) => buildRecoveryPlan(record, checkWithCapture(record, check, reads), kind, { leaveOut }));
-  if (!plan) return;
+  if (!plan) {
+    await dropPicked(target.picked);
+    return;
+  }
   const confirmation = confirmPlan(plan, { confirmed: true, tickBoxAccepted: !!preview.tickBox });
   // A fresh before-image of these slots AS THEY ARE NOW, confirmed on disk. Fails closed.
-  const z = planJournalZip(plan, { skeleton, title: what });
-  const saved = await saveOperationBeforeImage(what, plan, z);
-  if (!saved) return;
+  const z = planJournalZip(plan, { skeleton, title: what, now });
+  const saved = await saveOperationBeforeImage(what, plan, z, target);
+  if (!saved) {
+    await dropPicked(target.picked);
+    return;
+  }
   const hooks = demoCrashHooks(); // demo only (&crash): a second interruption, during the recovery
   state.busy = true;
   updateButtons();
@@ -2495,14 +2445,13 @@ function toggleLog() {
 
 // ---- More ▾ (UI-1): the rare actions of the current tab, then log and help ------
 function openMore(anchor) {
-  const items = moreItems(currentPlace(), { connected: state.connected, busy: state.busy, logShown: ui.logShown, testToolsShown: ui.testToolsShown });
+  const items = moreItems(currentPlace(), { connected: state.connected, busy: state.busy, logShown: ui.logShown });
   if (tabOf(currentPlace()) === "pedal") { // 0.7.1: added here, so src/core/places.js stays unchanged
     items.splice(items.findIndex((i) => i.id === "toggle-log"), 0,
       { id: "backup-folder", label: "Backup folder…", enabled: !state.busy, reason: state.busy ? "Wait for the current operation to finish" : null });
   }
   openMenu(anchor, "More", items, (id) => {
     if (id === "read-again") readAllSlots();
-    else if (id === "test-tools") setTestTools(!ui.testToolsShown);
     else if (id === "backup-folder") showBackupFolder();
     else if (id === "compare-files") $("dlg-compare").showModal();
     else if (id === "toggle-log") toggleLog();
@@ -2536,17 +2485,19 @@ function showHelp() {
         "Save amp as template… keeps a patch's amp and cabinet (or the amp only); Save MOD as template… its modulation. " +
         "Apply template…, in a patch's panel, puts those settings into that patch: only the template's effects change, and it can be undone.",
         "Import and export them here."] },
-      { heading: "Backups", lines: ["Open a backup file or a .prst file to look through it and compare it with your pedal. Read only.",
-        "A full backup also shows its templates (to import) and its history (a record only)."] },
+      { heading: "Backups", lines: ["Open a backup file or a .prst file to look through it and compare it with your pedal. The file is never changed.",
+        "A full backup also shows its templates (to import) and its history (a record only).",
+        "Restore puts patches from an accurate backup (made by this version with Back up…) back on the pedal, each in its own slot: " +
+        "one patch (Restore to pedal…), the selected ones, a bank, or all (Restore all…). The pedal is read exactly first; only patches " +
+        "that differ are written, each one checked, and Undo is offered afterwards. Older backups and .prst files can't be restored."] },
       { heading: "Dropping a file", lines: ["Drop a backup or .prst file onto the window to open it in Backups, or a template file to import it in Templates. Nothing is written to the pedal."] },
-      { heading: "Undo", lines: ["After a change to the pedal -- a Test-tools copy, or a Copy, Move, Swap, Rename, Apply template or Clear from a menu -- an Undo button " +
+      { heading: "Undo", lines: ["After a change to the pedal -- a Copy, Move, Swap, Rename, Apply template or Clear -- an Undo button " +
         "appears on the Pedal tab, saying what it undoes. Only the most recent change can be undone, and only while nothing else has " +
         "touched its slots since.", "On your GP-200 (not the demo), Copy, Move and Swap of one patch work between any slots, " +
         "Rename changes one patch's name in its own slot, Apply template… changes one patch's amp, cabinet or MOD, Clear… puts the built-in default back in one slot, and a bank's menu copies, moves or swaps all four of its slots. " +
         "Copy to… and Move to… in the selection bar take up to 16 selected patches, from any banks, to consecutive slots, in bank and slot order; unused slots are skipped. Swap of several patches is demo mode only, for now."] },
       { heading: "More ▾", lines: ["Less common things: read the pedal again, compare two backup files, the log, and what's coming.",
-        "Backup folder…, on the Pedal tab: choose a folder where each change's automatic backup is saved, without a save dialog.",
-        "Test tools (bank 60), on the Pedal tab: a temporary development tool that copies one patch into bank 60 to check writing to the pedal."] },
+        "Backup folder…, on the Pedal tab: choose a folder where each change's automatic backup is saved, without a save dialog."] },
     ],
   });
 }
@@ -2610,7 +2561,7 @@ function init() {
   }
 
   $("btn-connect").addEventListener("click", connect);
-  $("btn-cancel").addEventListener("click", () => { state.cancel = true; });
+  for (const b of ["btn-cancel", "btn-stop-restore"]) $(b).addEventListener("click", () => { state.cancel = true; });
   $("btn-status-details").addEventListener("click", showLogDetails);
   $("btn-problem").addEventListener("click", () => {
     $("status").scrollIntoView({ block: "center" });
@@ -2621,6 +2572,7 @@ function init() {
   $("btn-backup-sel").addEventListener("click", () => (ui.mode === "backup" ? extractFromBackup(selection.list()) : backup(selection.list())));
   $("btn-clear-sel").addEventListener("click", () => { selection.clear(); renderGrid(); });
   $("btn-sel-copy").addEventListener("click", () => startSelectionOperation("copy-to"));
+  $("btn-sel-restore").addEventListener("click", () => restoreSlots(selection.list()));
   $("btn-sel-move").addEventListener("click", () => startSelectionOperation("move-to"));
   $("btn-sel-swap").addEventListener("click", () => startOperation("swap-with", selection.list()));
   $("search").addEventListener("input", applySearch);
@@ -2658,18 +2610,11 @@ function init() {
   $("btn-read-compare-close").addEventListener("click", () => { $("read-compare").hidden = true; });
   $("btn-read-compare-save").addEventListener("click", () => saveConfirmed("Read-compare report",
     new TextEncoder().encode(state.lastReadCompare + "\n"), "gp200-librarian_read-compare.txt", { ...TXT, description: "Report" }));
-  $("sel-dest").replaceChildren(...SCRATCH_SLOTS.map((slot) => Object.assign(document.createElement("option"), {
-    value: String(slot), textContent: slotToDisplayLabel(slot),
-  })));
-  $("btn-copy").addEventListener("click", startCopy);
-  $("btn-undo").addEventListener("click", startUndo);
-  $("btn-write-result-close").addEventListener("click", () => { $("write-result").hidden = true; });
-  $("btn-scratch-close").addEventListener("click", () => setTestTools(false));
   $("btn-cmp-run").addEventListener("click", runFileCompare);
   $("btn-cmp-save").addEventListener("click", () => saveConfirmed("Backup-compare report",
     new TextEncoder().encode(state.lastFileCompare + "\n"), "gp200-librarian_backup-compare.txt", { ...TXT, description: "Report" }));
   document.addEventListener("keydown", (e) => {
-    if (e.target instanceof HTMLInputElement || $("dlg-compare").open || $("dlg-write").open || $("dlg-nofile").open || !gridShown()) return;
+    if (e.target instanceof HTMLInputElement || $("dlg-compare").open || $("dlg-nofile").open || !gridShown()) return;
     if (e.key === "Escape" && ui.summaryOpen && !docked()) {
       closeSummary();
       return;
@@ -2994,6 +2939,9 @@ async function runOperation(op, { skipped = [] } = {}) {
     } else if (op.kind === "clear") {
       sources = dests = [op.slot];
       what = `Clear ${slotToDisplayLabel(op.slot)}`;
+    } else if (op.kind === "restore") {
+      sources = dests = op.slots;
+      what = `Restore ${restoreScope(op.slots)} from the backup`;
     } else {
       sources = bank ? bankSlots(op.fromBank) : op.kind === "swap" ? op.a : op.from;
       const start = op.kind === "swap" ? op.b : op.to;
@@ -3004,21 +2952,31 @@ async function runOperation(op, { skipped = [] } = {}) {
     setStatus(`${kind}: ${e.message}`, "err");
     return;
   }
-  // As the Test tools do: an unfinished operation blocks its slots before anything is read or previewed.
-  const writes = kind === "copy" || kind === "rename" || kind === "clear" || kind === "block-apply" ? dests : [...sources, ...dests];
+  // An unfinished operation blocks its slots before anything is read or previewed.
+  const writes = kind === "copy" || kind === "rename" || kind === "clear" || kind === "block-apply" || kind === "restore" ? dests : [...sources, ...dests];
   const clear = await writeClearance(operationsStore, journal, writes);
   if (!clear.ok) {
     setStatus(`${what}: ${clear.message}`, "err");
     return;
   }
   let plan;
+  // 0.15.0 stage 3: a restore's "Now" is an exact read of the pedal (same-model capture), asked for first (R2).
+  let dumps = op.kind === "restore" ? await restoreNow(what, op.slots) : null;
+  if (op.kind === "restore" && !dumps) return;
   try {
-    const dumps = new Map();
-    for (const slot of new Set([...sources, ...dests].filter((s) => s >= 0 && s <= 255))) {
-      dumps.set(slot, (await state.device.readDump(slot)).decoded); // fresh reads of every slot involved
+    if (!dumps) {
+      dumps = new Map();
+      for (const slot of new Set([...sources, ...dests].filter((s) => s >= 0 && s <= 255))) {
+        dumps.set(slot, (await state.device.readDump(slot)).decoded); // fresh reads of every slot involved
+      }
     }
     plan = buildPlan(op, dumps, { moveClearAllowed: !!latest()?.defaultCheck?.moveClearAllowed, log });
   } catch (e) {
+    if (op.kind === "restore" && e.code === "nothing-to-do") {
+      log.info(`${what}: ${e.message}`, { keep: true });
+      setStatus(`${what}: ${e.message}`, "ok");
+      return;
+    }
     if (e.detail?.technical) log.info(`${what}: refused (${e.code}): ${e.detail.technical}`, { keep: true });
     setStatus(`${what}: ${e.message}`, "err");
     return;
@@ -3029,34 +2987,131 @@ async function runOperation(op, { skipped = [] } = {}) {
     tick: preview.tickBox,
     choices: [{ value: "go", label: preview.confirmLabel, write: true }, { value: "cancel", label: "Cancel", focus: true }] });
   if (go !== "go") { setStatus(`${what}: cancelled. Nothing was written.`); return; }
+  if (op.kind === "restore") { // 0.15.0 stage 3: the operation is the slots it writes (plan.js writeOp); same bytes, same tick box
+    op = plan.writeOp;
+    plan = buildPlan(op, dumps, { log });
+  }
+  const now = new Date();
+  const target = await beforeImageTarget(what, plan, now); // at the click: Chrome needs it there
+  if (!target) return;
   plan = await captureConfirmed(what, plan, (reads) => buildPlan(op, reads, { moveClearAllowed: !!latest()?.defaultCheck?.moveClearAllowed, log }));
-  if (!plan) return;
+  if (!plan) {
+    await dropPicked(target.picked);
+    return;
+  }
   const confirmation = confirmPlan(plan, { confirmed: true, tickBoxAccepted: !!preview.tickBox });
-  const z = planJournalZip(plan, { skeleton, title: what });
-  const saved = await saveOperationBeforeImage(what, plan, z);
-  if (!saved) return;
+  const z = planJournalZip(plan, { skeleton, title: what, now });
+  const saved = await saveOperationBeforeImage(what, plan, z, target);
+  if (!saved) {
+    await dropPicked(target.picked);
+    return;
+  }
   const hooks = demoCrashHooks();
+  const progress = writeProgress(what, plan);
   state.busy = true;
+  state.cancel = false;
+  state.restoring = plan.kind === "restore";
   updateButtons();
   let result;
   try {
     result = await executePlan(state.device, plan, {
       confirmation, beforeImage: { bytes: z.bytes, saved }, journal: operationsStore, history: journal, log, ownership,
       wakeLock: globalThis.navigator?.wakeLock,
-      onProgress: (e) => { hooks.onProgress(e); if (e.phase === "step") setStatus(`${what}: step ${e.step + 1} of ${plan.steps.length}…`); },
+      onProgress: (e) => { hooks.onProgress(e); progress(e); },
+      // 0.15.0 stage 3: a restore can be stopped with the Stop button; the executor stops only between writes.
+      ...(plan.kind === "restore" ? { signal: { get aborted() { return state.cancel; } } } : {}),
     });
   } catch (e) {
     state.busy = false;
+    state.restoring = false;
+    setProgress(0, 0);
     updateButtons();
     if (!demoCrash.crashed) setStatus(`${what}: ${e.message}`, "err");
     return;
   }
-  for (const st of result.steps) if (st.readBack) updateSnapshotSlot(st.slot, st.readBack);
+  for (const st of result.steps) if (st.readBack) updateSnapshotSlot(st.slot, st.readBack, { exact: true });
   state.busy = false;
+  state.restoring = false;
+  setProgress(0, 0);
   refreshView();
-  setStatus(result.ok ? `${what}: done and verified.${folderNote(saved)}` : `${what}: ${result.summary}. ${result.stopReason?.message ?? ""}`, result.ok ? "ok" : "err");
+  setStatus(result.ok ? `${what}: ${restoreDone(plan) ?? "done and verified."}${folderNote(saved)}` : `${what}: ${result.summary}. ${result.stopReason?.message ?? ""}`, result.ok ? "ok" : "err");
   await checkUnfinishedOperations();
   await refreshEngineUndo();
+}
+
+/**
+ * 0.15.0 stage 3 (R2): a restore asks once, plainly, then reads its slots exactly (the same-model capture) for the
+ * preview's "Now". Reads and preset changes only. Null if cancelled or the read failed (the reason on the status line).
+ */
+async function restoreNow(what, slots) {
+  const n = slots.length;
+  const go = await askChoice({ title: `${what}?`, message: [
+    `First the Librarian reads ${n === 1 ? "this slot" : `these ${n} slots`} on your pedal exactly and compares ${n === 1 ? "it" : "them"} ` +
+      "with the backup. Nothing is written yet: you see what would change, and confirm, before anything is written.",
+    { warning: `The pedal switches patches while it reads. ${UNSAVED_EDITS_WARNING}` }],
+  choices: [{ value: "go", label: "Read and compare" }, { value: "cancel", label: "Cancel", focus: true }] });
+  if (go !== "go") { setStatus(`${what}: cancelled. Nothing was read or written.`); return null; }
+  state.busy = true;
+  updateButtons();
+  setStatus(`${what}: reading the pedal exactly… · about ${Math.max(1, Math.round(restoreReadSeconds(n)))} s`);
+  try {
+    return await trustedReads(state.device, slots, { ownership, log, what: "Restore: reading the pedal" });
+  } catch (e) {
+    setStatus(`${what}: ${e.message}`, "err");
+    return null;
+  } finally {
+    state.busy = false;
+    updateButtons();
+  }
+}
+
+/** The status line (and, for a restore, the progress bar and time left, R4) while a plan runs. */
+function writeProgress(what, plan) {
+  const n = plan.steps.length;
+  const restore = plan.kind === "restore";
+  const left = restoreLeft(plan);
+  let firstAt = null;
+  return (e) => {
+    if (e.phase === "step") {
+      if (!restore) { setStatus(`${what}: step ${e.step + 1} of ${n}…`); return; }
+      firstAt ??= performance.now();
+      setProgress(e.step, n);
+      setStatus(`${what}: restored and verified ${e.step} of ${n} · ${left("step", e.step, performance.now() - firstAt)}`);
+    } else if (restore && e.phase === "recheck") {
+      setStatus(`${what}: checking the pedal again before writing… · ${left("recheck")}`);
+    } else if (restore && e.phase === "end-state") {
+      setProgress(n, n);
+      setStatus(`${what}: restored and verified ${n} of ${n} · final check of every slot… · ${left("end-state")}`);
+    }
+  };
+}
+
+/** A restore's time left in words, by phase (R4): its whole scope is read three times, and each write is paced as measured. */
+function restoreLeft(plan) {
+  const scope = plan.steps.length + (plan.checkOnly?.length ?? 0);
+  const time = (s) => (s < 90 ? `about ${Math.max(1, Math.round(s))} s` : `about ${Math.round(s / 60)} min`);
+  return (phase, done = 0, stepsMs = 0) => `${time(restoreTimeLeft({ scope, writes: plan.steps.length, phase, done, stepsMs }))} left`;
+}
+
+/** A restore's result, claiming only what the end-state check verified (every written and every skipped slot). */
+function restoreDone(plan) {
+  if (plan.kind !== "restore") return null;
+  const n = plan.steps.length;
+  const all = n + (plan.checkOnly?.length ?? 0);
+  return `${n} restored and verified; ${all === 1 ? "the slot matches" : `all ${all} slots in it match`} the backup (checked at the end).`;
+}
+
+/** The open backup as a restore source: its exact copies only. */
+function restoreSource() {
+  const src = ui.backupSource;
+  return { accurate: src?.info?.accurate === true, fileName: src?.fileName ?? null, createdAt: src?.startedAt ?? null,
+    dumps: (src?.dumps ?? []).map((d, s) => (src.provenance[s] === "raw" ? d : null)) };
+}
+
+/** 0.15.0 stage 3: restore these slots of the open backup to the same slots on the pedal. */
+function restoreSlots(slots) {
+  if (state.busy || !slots.length) return;
+  return runOperation({ kind: "restore", slots: [...slots].sort((a, b) => a - b), backup: restoreSource() });
 }
 
 /** 0.13.0: a write preview, ending with where the before-image goes and, standing out, the unsaved-edits warning. */
@@ -3079,7 +3134,7 @@ async function writeMessage(preview) {
 async function captureConfirmed(what, plan, rebuild) {
   state.busy = true;
   updateButtons();
-  setStatus(`${what}: reading the slots involved…`);
+  setStatus(`${what}: reading the slots involved…${plan.kind === "restore" ? ` · ${restoreLeft(plan)("capture")}` : ""}`);
   try {
     return await captureForPlan(state.device, plan, rebuild, { ownership, log });
   } catch (e) {
@@ -3106,7 +3161,7 @@ function previewMessage(preview) {
  * operation left it. Then the normal sequence: a Now → After preview (with the tick box if a
  * real patch would be replaced), a fresh before-image file confirmed on disk, and the normal
  * executor with every gate (ownership, operation lock, write clearance, journal, permit,
- * per-step verification, end-state check). Never the legacy Test tools' Undo, and never retried.
+ * per-step verification, end-state check). Never retried.
  */
 async function engineUndo() {
   if (state.busy || !state.device || !state.connected || !state.engineUndo) return;
@@ -3143,13 +3198,23 @@ async function engineUndo() {
     tick: preview.tickBox,
     choices: [{ value: "go", label: preview.confirmLabel, write: true }, { value: "cancel", label: "Cancel", focus: true }] });
   if (go !== "go") { setStatus(`${what}: cancelled. Nothing was written.`); return; }
+  const now = new Date();
+  const target = await beforeImageTarget(what, plan, now); // at the click: Chrome needs it there
+  if (!target) return;
   plan = await captureConfirmed(what, plan, (reads) => buildUndoPlan(record, checkWithCapture(record, check, reads)));
-  if (!plan) return;
+  if (!plan) {
+    await dropPicked(target.picked);
+    return;
+  }
   const confirmation = confirmPlan(plan, { confirmed: true, tickBoxAccepted: !!preview.tickBox });
-  const z = planJournalZip(plan, { skeleton, title: what });
-  const saved = await saveOperationBeforeImage(what, plan, z);
-  if (!saved) return;
+  const z = planJournalZip(plan, { skeleton, title: what, now });
+  const saved = await saveOperationBeforeImage(what, plan, z, target);
+  if (!saved) {
+    await dropPicked(target.picked);
+    return;
+  }
   const hooks = demoCrashHooks();
+  const progress = writeProgress(what, plan);
   state.busy = true;
   updateButtons();
   let result;
@@ -3157,16 +3222,18 @@ async function engineUndo() {
     result = await runUndo(state.device, plan, {
       confirmation, beforeImage: { bytes: z.bytes, saved }, journal: operationsStore, history: journal, log, ownership,
       wakeLock: globalThis.navigator?.wakeLock,
-      onProgress: (e) => { hooks.onProgress(e); if (e.phase === "step") setStatus(`${what}: step ${e.step + 1} of ${plan.steps.length}…`); },
+      onProgress: (e) => { hooks.onProgress(e); progress(e); },
     });
   } catch (e) {
     state.busy = false;
+    setProgress(0, 0);
     updateButtons();
     if (!demoCrash.crashed) setStatus(`${what}: ${e.message}`, "err");
     return;
   }
-  for (const st of result.steps) if (st.readBack) updateSnapshotSlot(st.slot, st.readBack);
+  for (const st of result.steps) if (st.readBack) updateSnapshotSlot(st.slot, st.readBack, { exact: true });
   state.busy = false;
+  setProgress(0, 0);
   refreshView();
   setStatus(result.ok ? `${what}: done and verified.${folderNote(saved)}` : `${what}: ${result.summary}. ${result.stopReason?.message ?? ""}`, result.ok ? "ok" : "err");
   await checkUnfinishedOperations();
@@ -3175,8 +3242,6 @@ async function engineUndo() {
 
 /** Demo-only switches for checking the interface without a pedal:
  *  &auto connect at once, &reread read twice, &sel=36 select bank 36,
- *  &democopy=140-236 copy slot 140 to 236 with the confirmation accepted
- *  automatically (demo pedal only), &demoundo then undo it,
  *  &foot=140 then press the demo pedal's footswitch to slot 140,
  *  S3.1 review: &op=copy:140-236 | move:236-237 | swap:237-238 (or bank-copy:36-60 | bank-move:… |
  *  bank-swap:…, banks, S3.2 slice 3) runs one operation through the
@@ -3196,16 +3261,6 @@ async function demoScript(p) {
   if (p.get("sel")) {
     selection.clickBank(Number(p.get("sel")));
     renderGrid();
-  }
-  const dc = /^(\d+)-(\d+)$/.exec(p.get("democopy") ?? "");
-  if (dc) {
-    state.autoConfirm = true;
-    selection.click(Number(dc[1]), {});
-    $("sel-dest").value = dc[2];
-    renderGrid();
-    await startCopy();
-    if (p.has("demoundo")) await startUndo();
-    state.autoConfirm = false;
   }
   if (p.get("foot")) state.demoPedal?.pressFootswitch(Number(p.get("foot")));
   // S3.1 review: &crash arms a simulated crash for the next operation; &op runs one operation.

@@ -29,6 +29,7 @@ import {
 } from "./patch.js";
 import { BACKUP_FORMAT, BACKUP_FORMAT_V1, BACKUP_KINDS } from "./backup.js";
 import { sha256Hex } from "./sha256.js";
+import { CAPTURE_METHOD } from "./accurate-capture.js";
 import { labelToSlot, slotToDisplayLabel, TOTAL_SLOTS } from "./slots.js";
 import { readZip } from "./unzip.js";
 import { stateLines } from "./library.js";
@@ -107,13 +108,28 @@ function identifyBackup(zip, manifest, { prst, raw, fileName }) {
       throw new Error(`${fileName}: damaged backup: ${name} is not listed in the manifest`);
     }
   }
-  return { format: manifest.format, version: 2, kind: manifest.kind, checksums: "verified", verifiedEntries };
+  return { format: manifest.format, version: 2, kind: manifest.kind, checksums: "verified", verifiedEntries, ...accuracyOf(manifest, raw) };
+}
+
+/**
+ * 0.15.0: is this (checksum-verified, format 2) backup accurate? Only if it says it was made by the same-model capture
+ * and every slot with an exact copy is marked accurate. Anything older is a plain read: its control-assignment indexes
+ * may be clamped or remapped, so it is never restored.
+ */
+function accuracyOf(manifest, raw) {
+  const entries = Array.isArray(manifest.slots) ? manifest.slots.filter((e) => raw.has(e.slot)) : [];
+  const accurate = manifest.capture?.method === CAPTURE_METHOD && entries.length > 0 && entries.every((e) => e.accurate === true) &&
+    entries.length === raw.size;
+  return { accurate, capture: accurate ? manifest.capture : null };
 }
 
 /** "librarian backup format 2, pedal, 513 entries checksum-verified" etc. */
 export function describeBackupInfo(info) {
-  if (info.version === 2) return `GP200 Librarian backup format 2, ${info.kind} backup, ${info.verifiedEntries} entries checksum-verified`;
-  if (info.version === 1) return `GP200 Librarian backup format 1, ${info.kind} backup (no checksums in format 1)`;
+  if (info.version === 2) {
+    return `GP200 Librarian backup format 2, ${info.kind} backup, ${info.verifiedEntries} entries checksum-verified` +
+      (info.kind === "templates" ? "" : info.accurate ? ", accurate" : ", older (plain read): control assignments may be wrong");
+  }
+  if (info.version === 1) return `GP200 Librarian backup format 1, ${info.kind} backup (no checksums in format 1), older (plain read): control assignments may be wrong`;
   return info.kind === "foreign" ? "backup without a GP200 Librarian manifest (e.g. GP-200 Patch Manager): .prst files only, no checksums"
     : "not a recognised backup";
 }

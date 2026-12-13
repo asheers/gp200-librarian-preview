@@ -19,6 +19,9 @@ import { REAL_PEDAL_ACTIONS } from "./real-pedal.js";
 
 const LIVE_REREAD = (what) => (c) => (!c.read ? "Not read yet" : c.connected ? true : `Connect first: a live patch is re-read before ${what}`);
 const IN_BACKUP = (c) => c.present || "Not in this backup";
+/** 0.15.0 stage 3: restore from an accurate backup to the same slot(s) on the pedal (backup-source.js restoreRefusal). */
+const RESTORE = (c) => (!c.present ? "Not in this backup" : c.restoreBlock ? c.restoreBlock : !c.connected ? "Connect first"
+  : c.busy ? "Wait for the current operation" : true);
 /**
  * S3.2 slice 1: Copy, Move and Swap for one patch at a time. The real pedal
  * may use only the actions in REAL_PEDAL_ACTIONS (0.6.0: Copy, Move and Swap,
@@ -87,6 +90,8 @@ export const ACTIONS = Object.freeze([
   { id: "backup-export-prst", label: "Export for Valeton editor (.prst)…", scope: "backup-patch", enabled: IN_BACKUP },
   { id: "backup-save-amp-template", label: "Save amp as template…", scope: "backup-patch", enabled: IN_BACKUP },
   { id: "backup-save-mod-template", label: "Save MOD as template…", scope: "backup-patch", enabled: IN_BACKUP },
+  { id: "backup-restore", label: "Restore to pedal…", scope: "backup-patch", enabled: RESTORE },
+  { id: "backup-restore-bank", label: "Restore bank…", scope: "backup-bank", enabled: RESTORE },
   // selection
   { id: "backup-selection", label: "Back up selected", scope: "selection", enabled: (c) => c.size > 0 || "Nothing selected" },
   { id: "clear-selection", label: "Clear", scope: "selection", enabled: (c) => c.size > 0 || "Nothing selected" },
@@ -99,7 +104,6 @@ export const ACTIONS = Object.freeze([
  * @type {readonly {id: string, label: string, what: string}[]}
  */
 export const PLANNED = Object.freeze([
-  { id: "restore", label: "Restore from a backup", what: "put patches from a backup back on the pedal" },
   { id: "template-apply", label: "Apply a whole-patch template", what: "put a whole-patch template on the pedal (amp and MOD templates can be applied now)" },
 ].map(Object.freeze));
 // Note: single-patch Copy, Move and Swap (S3.2 slice 1) and bank Copy, Move and

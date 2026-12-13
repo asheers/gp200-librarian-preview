@@ -123,6 +123,8 @@ button.write { background: var(--wr-line); border-color: var(--wr-line); color: 
 .pill[data-state="err"] { color: var(--err); }
 
 .progress-row { padding-top: 10px; }
+/* A running restore: the progress and its Stop button stay in view (level with the tabs, so above the selection bar). */
+.progress-row.restoring { position: sticky; top: var(--tabs-h, 56px); z-index: 15; background: var(--panel); border-bottom: 1px solid var(--accent); }
 .progress { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-bottom: 6px; }
 .progress-fill { height: 100%; width: 0; background: var(--accent); transition: width 0.1s linear; }
 .status { margin: 0; color: var(--muted); }

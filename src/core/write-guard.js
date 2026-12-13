@@ -38,8 +38,12 @@
 //   beginWrite(handle, s)  one write to s, which must be in the permit, under
 //                          the active handle (no other code can use it).
 //                          The write must then follow the CLI pacing exactly:
+//                            [0.15.0 stage 2, optional, once: preset change
+//                            to s itself, so s can be read while it is active
+//                            right before it is written (trusted pre-step read)]
 //                            preset change to s ^ 1 (the park; D-P2: only as
-//                            the first message of this write), upload to s,
+//                            the first preset change of this write, or right
+//                            after the optional one), upload to s,
 //                            preset change to s;
 //                          anything else is refused.
 //   endWrite()             ends the write; ending it before its last preset
@@ -152,7 +156,7 @@ export function guardedOutput(port, { onRefused = () => {}, onSent = () => {} } 
   if (GUARDED.has(port)) return port;
   let uploading = false;
   let permit = null; // the active permit handle
-  let write = null; // the permitted write in progress: {slot, phase: "start" | "parked" | "uploaded" | "selected"}
+  let write = null; // the permitted write in progress: {slot, phase: "start" | "own" | "parked" | "uploaded" | "selected"}
   let capture = null; // the active capture permit: {slots: Set<number>}; never alongside a write permit
   const revoke = () => {
     permit = null;
@@ -180,7 +184,8 @@ export function guardedOutput(port, { onRefused = () => {}, onSent = () => {} } 
         if (!capture.slots.has(c.slot)) refuse(`a preset change to ${here}, which this capture does not cover`, msg);
       } else {
         if (!permit || !write) refuse(`a preset change to ${here} with no permitted write in progress`, msg);
-        if (write.phase === "start" && c.slot === (write.slot ^ 1)) write.phase = "parked";
+        if (write.phase === "start" && c.slot === write.slot) write.phase = "own"; // stage 2: the trusted pre-step read
+        else if ((write.phase === "start" || write.phase === "own") && c.slot === (write.slot ^ 1)) write.phase = "parked";
         else if (write.phase === "uploaded" && c.slot === write.slot) write.phase = "selected";
         else refuse(`a preset change to ${here} that the permitted write to ${slotToDisplayLabel(write.slot)} does not need now`, msg);
       }

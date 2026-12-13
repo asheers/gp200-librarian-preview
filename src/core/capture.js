@@ -58,10 +58,24 @@ export function sameOrClamped(expected, read, { eitherWay = false } = {}) {
     ((d.b === 0 && d.a !== 0) || (eitherWay && d.a === 0 && d.b !== 0)));
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isActive = (device, slot) => device.activeSlot?.slot === slot && device.activeSlot.how === "echo";
+/**
+ * 0.15.0 stage 2: the capture (true bytes) against the plain read the user confirmed. A plain read never trusts a
+ * model-dependent assignment index (H-GC2: another active model can clamp it to 0 OR remap it, 1 <-> 2), so those
+ * bytes are not compared; every other byte must be equal. The capture's own value is what is written, saved and
+ * checked afterwards. Used only for this comparison: every later check compares true bytes with sameOrClamped.
+ */
+export function sameApartFromIndexes(truth, plain) {
+  const c = classifyDumpDiff(truth, plain);
+  if (c.contentIdentical) return true;
+  if (c.lengthA !== c.lengthB) return false;
+  return c.content.every((d) => INDEX.has(d.off) && truth[d.off - 1 - CONTENT_FILE_START] <= MAX_BLOCK &&
+    plain[d.off - 1 - CONTENT_FILE_START] === truth[d.off - 1 - CONTENT_FILE_START]);
+}
 
-async function echoed(device, slot, waitMs) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const isActive = (device, slot) => device.activeSlot?.slot === slot && device.activeSlot.how === "echo";
+
+export async function echoed(device, slot, waitMs) {
   const end = performance.now() + waitMs;
   while (!isActive(device, slot) && performance.now() < end) await sleep(5);
   return isActive(device, slot);
@@ -126,13 +140,24 @@ const shape = (p) => JSON.stringify({ kind: p.kind, permit: p.permitSlots, input
 
 /**
  * The plan to run: rebuilt from a capture of every input of the confirmed plan. Stops if the
- * capture differs from what the user confirmed in any way but a clamped index, or if the rebuilt
+ * capture differs from what the user confirmed in any way but a model-dependent index (0.15.0: clamped
+ * or remapped; a plain read never trusts one), or if the rebuilt
  * plan would write something else or replace a patch the confirmation did not name.
  * @param {object} plan the plan the user confirmed
  * @param {(reads: Map<number, Uint8Array>) => object} rebuild builds the same plan from the capture
  */
+/** Above this many slots the capture is grouped (same-model covers) rather than one preset change per slot. */
+export const GROUPED_FROM = 16;
+
 export async function captureForPlan(device, plan, rebuild, opts) {
-  const reads = await captureSlots(device, plan.inputs.map((i) => i.slot), opts);
+  // 0.15.0 stage 3 (R3, D8): a restore's preview already holds accurate reads, so it is captured the same grouped way
+  // (fewer preset changes for many slots) and compared strictly: read noise only, no tolerance on any index. So is any
+  // plan past the 16 patches the per-slot capture was accepted for on hardware (an Undo or recovery of a large restore).
+  const restore = plan.kind === "restore";
+  const slots = plan.inputs.map((i) => i.slot);
+  const checkOnly = restore ? plan.checkOnly ?? [] : [];
+  const reads = restore || slots.length > GROUPED_FROM ? await groupedCapture(device, [...slots, ...checkOnly.map((c) => c.slot)], opts)
+    : await captureSlots(device, slots, opts);
   const refuse = (code, message) => {
     const e = new CaptureError(code, message);
     opts.log?.error(`Capture stopped: ${e.message}`);
@@ -140,9 +165,16 @@ export async function captureForPlan(device, plan, rebuild, opts) {
   };
   for (const inp of plan.inputs) {
     const truth = reads.get(inp.slot);
-    if (!sameOrClamped(truth, inp.dumpAtConfirm)) throw refuse("changed", `${inp.label} changed since you confirmed, or the pedal had unsaved edits on it.`);
+    if (restore ? !classifyDumpDiff(truth, inp.dumpAtConfirm).contentIdentical : !sameApartFromIndexes(truth, inp.dumpAtConfirm)) throw refuse("changed", `${inp.label} changed since you confirmed, or the pedal had unsaved edits on it.`);
     const c = classifyDumpDiff(truth, inp.dumpAtConfirm);
     for (const d of c.content) opts.log?.info(`Capture: ${inp.label} file 0x${d.off.toString(16)} read ${d.b} with another patch active, ${d.a} with this one`, { keep: true });
+  }
+  // A restore's skipped slots: still exactly as in the preview, or stop (never written, never added to the writes).
+  for (const c of checkOnly) {
+    if (!classifyDumpDiff(reads.get(c.slot), c.expected).contentIdentical) {
+      throw refuse("changed", `${c.label} changed since the preview (it was going to be skipped as identical to the backup). ` +
+        "Nothing was written. Start the restore again to see the new preview.");
+    }
   }
   let rebuilt;
   try {
@@ -156,4 +188,10 @@ export async function captureForPlan(device, plan, rebuild, opts) {
   }
   rebuilt.activeSlotCapture = true;
   return rebuilt;
+}
+
+/** The grouped same-model capture of `slots` (accurate-capture.js trustedReads), loaded lazily: that module imports this one. */
+async function groupedCapture(device, slots, { ownership, log, echoWaitMs = 1000 }) {
+  const { trustedReads } = await import("./accurate-capture.js");
+  return trustedReads(device, slots, { ownership, log, echoWaitMs, what: "Capture" });
 }

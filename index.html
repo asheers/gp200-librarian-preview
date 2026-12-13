@@ -55,10 +55,11 @@
   <input type="file" id="open-backup-file" accept=".zip,.prst" hidden>
   <input type="file" id="tpl-import-file" accept=".json,.zip,.prst" hidden>
 
-  <section class="progress-row" aria-live="polite">
+  <section class="progress-row" id="progress-row" aria-live="polite">
     <div class="progress" id="progress" hidden><div class="progress-fill" id="progress-fill"></div></div>
     <div class="status-line">
       <p class="status" id="status">Connect your GP-200 with USB, then click <b>Connect</b>. The first read starts automatically.</p>
+      <button id="btn-stop-restore" type="button" hidden>Stop after this patch</button>
       <button id="btn-status-details" class="small" type="button" hidden title="Show the log, with the details of this problem">Details</button>
     </div>
   </section>
@@ -84,43 +85,11 @@
     <details class="report-details" id="recovery-details"><summary>Details</summary><pre id="recovery-text"></pre></details>
   </section>
 
-  <!-- UI-4: Undo is a Pedal-tab action, shown only when there is something to undo (brief 3.6). -->
-  <section class="undo-bar" id="undo-bar" data-region="undo" hidden aria-live="polite">
-    <span id="undo-text" class="undo-text"></span>
-    <button id="btn-undo" disabled>Undo last copy</button>
-  </section>
-
-  <!-- S3.2 slice 4: single-level Undo of the most recent completed Copy/Move/Swap (patch or bank),
-       separate from the Test tools' Undo above. On the real pedal only after a one-patch Copy, Move or Swap
-       (0.6.0); shown only while there is one. -->
+  <!-- S3.2 slice 4: single-level Undo of the most recent completed operation, shown only while there is one.
+       (0.15.0: Phase 2's bank-60 tools and their own Undo bar are retired.) -->
   <section class="undo-bar" id="engine-undo-bar" data-region="engine-undo" hidden aria-live="polite">
     <span id="engine-undo-text" class="undo-text"></span>
     <button id="btn-engine-undo" disabled>Undo</button>
-  </section>
-
-  <!-- The result of a write (copy or Undo), on the Pedal tab whether or not the test tools are open. -->
-  <section class="result" id="write-result" data-region="write-result" hidden>
-    <div class="result-head">
-      <strong id="write-result-title"></strong>
-      <button id="btn-write-result-close" class="small" aria-label="Hide">Hide</button>
-    </div>
-    <details class="report-details" id="write-result-details"><summary>Details</summary><pre id="write-result-text"></pre></details>
-  </section>
-
-  <!-- UI-4: temporary development tool (brief section 4), opened from More ▾ on the Pedal tab only. -->
-  <section class="scratch" id="scratch" data-region="scratch" hidden aria-label="Test tools (bank 60)">
-    <div class="scratch-head">
-      <strong>Test tools (bank 60)</strong>
-      <span class="hint">A development tool for checking writes to the pedal. It will be replaced by the real Copy and Move.</span>
-      <button id="btn-scratch-close" class="small" type="button" aria-label="Close test tools">Close</button>
-    </div>
-    <section class="writebar" id="writebar" aria-label="Copy to scratch slot">
-      <strong class="writebar-title">Copy to scratch slot</strong>
-      <span id="copy-source" class="copy-source">Select one patch to copy</span>
-      <label>to <select id="sel-dest" aria-label="Scratch destination"></select></label>
-      <button id="btn-copy" class="write" disabled>Copy to scratch&hellip;</button>
-      <span class="hint">The Test tools write only to bank 60. Every copy is read back and verified. Undo appears above the banks.</span>
-    </section>
   </section>
 
   <section class="backups-empty" id="backups-empty" data-region="backups-empty" aria-label="Backups">
@@ -153,6 +122,7 @@
     <button id="btn-sel-copy" class="small" disabled>Copy to&hellip;</button>
     <button id="btn-sel-move" class="small" disabled>Move to&hellip;</button>
     <button id="btn-sel-swap" class="small" disabled>Swap with&hellip;</button>
+    <button id="btn-sel-restore" class="small" disabled hidden>Restore selected&hellip;</button>
     <button id="btn-clear-sel" class="small" disabled>Clear</button>
   </section>
 
@@ -211,20 +181,6 @@
         <button value="close">Close</button>
       </div>
       <pre id="cmp-out"></pre>
-    </form>
-  </dialog>
-
-  <dialog id="dlg-write">
-    <form method="dialog" class="dlg">
-      <h2 id="write-title"></h2>
-      <ul id="write-lines" class="write-lines"></ul>
-      <p class="write-note">Before anything is written, the current contents of the destination are saved
-        (a download, plus the browser's journal). The destination is then read again; if it has changed, nothing is written.</p>
-      <label class="write-ack"><input type="checkbox" id="chk-write-ack"> <span id="write-ack-text"></span></label>
-      <div class="dlg-actions">
-        <button type="button" id="btn-write-go" class="write" disabled></button>
-        <button value="cancel" id="btn-write-cancel">Cancel</button>
-      </div>
     </form>
   </dialog>
 

@@ -97,6 +97,43 @@ async function unusableReason(handle, failure) {
 }
 
 /**
+ * Step 1 of a save: open the save dialog. Call it straight from a click: Chrome only opens the dialog while the
+ * click's user activation lasts (a few seconds). S0-1 (2026-12-07): asked after a 15 s accurate capture, it failed
+ * with "Must be handling a user gesture"; so a backup from the pedal picks its file first, then reads, then writes.
+ * @returns {Promise<{status: "picked", method: "picker", handle: FileSystemFileHandle}
+ *   | {status: "download", method: "download"} | {status: "cancelled", method: "picker"}
+ *   | {status: "failed", method: "picker", error: string}>}
+ */
+export async function pickSaveFile(suggestedName, { description, mime, ext, picker = globalThis.showSaveFilePicker ?? null }) {
+  if (typeof picker !== "function") return { status: "download", method: "download" };
+  try {
+    const handle = await picker({ id: SAVE_DIALOG_ID, suggestedName, startIn: "downloads", types: [{ description, accept: { [mime]: [ext] } }] });
+    return { status: "picked", method: "picker", handle };
+  } catch (e) {
+    if (e?.name === "AbortError") return { status: "cancelled", method: "picker" };
+    return { status: "failed", method: "picker", error: `could not open the save dialog: ${e?.message ?? e}` };
+  }
+}
+
+/**
+ * A picked file that will not be written after all (the backup failed or was stopped): remove it if it is still
+ * empty, so no 0-byte "backup" is left behind. A file with content is never removed.
+ * @returns {Promise<"removed"|"kept"|"not-removed">}
+ */
+export async function discardPicked(picked) {
+  const h = picked?.handle;
+  if (!h) return "kept";
+  try {
+    if ((await h.getFile()).size !== 0) return "kept";
+    if (typeof h.remove !== "function") return "not-removed";
+    await h.remove();
+    return "removed";
+  } catch {
+    return "not-removed";
+  }
+}
+
+/**
  * Save `bytes` as a file.
  * @param {Uint8Array} bytes
  * @param {string} suggestedName
@@ -106,6 +143,7 @@ async function unusableReason(handle, failure) {
  * @param {string} opts.ext e.g. ".zip"
  * @param {(fileName: string, blob: Blob) => void} opts.fallback the old download
  * @param {Function|null} [opts.picker] window.showSaveFilePicker (injectable for tests)
+ * @param {object|null} [opts.picked] the result of an earlier pickSaveFile: write there, open no dialog
  * @param {(a: SaveFailure & {name: string, attempt: number, of: number, retryInMs: number|null, unusable: string|null}) => void} [opts.onAttemptFailed]
  *   called after each failed attempt (for the log)
  * @param {number[]} [opts.retryDelaysMs] waits before each automatic retry
@@ -113,20 +151,16 @@ async function unusableReason(handle, failure) {
  * @returns {Promise<SaveResult>}
  */
 export async function saveFile(bytes, suggestedName, {
-  description, mime, ext, fallback, picker = globalThis.showSaveFilePicker ?? null,
+  description, mime, ext, fallback, picker = globalThis.showSaveFilePicker ?? null, picked = null,
   onAttemptFailed = () => {}, retryDelaysMs = RETRY_DELAYS_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
-  if (typeof picker !== "function") {
+  const p = picked ?? await pickSaveFile(suggestedName, { description, mime, ext, picker });
+  if (p.status === "download") {
     fallback(suggestedName, new Blob([bytes], { type: mime }));
     return { status: "unconfirmed", method: "download", name: suggestedName, bytes: bytes.length };
   }
-  let handle;
-  try {
-    handle = await picker({ id: SAVE_DIALOG_ID, suggestedName, startIn: "downloads", types: [{ description, accept: { [mime]: [ext] } }] });
-  } catch (e) {
-    if (e?.name === "AbortError") return { status: "cancelled", method: "picker" };
-    return { status: "failed", method: "picker", error: `could not open the save dialog: ${e?.message ?? e}` };
-  }
+  if (p.status !== "picked") return p;
+  const handle = p.handle;
   const expected = sha256Hex(bytes);
   const of = retryDelaysMs.length + 1;
   /** @type {SaveFailure[]} */

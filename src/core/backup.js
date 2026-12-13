@@ -37,6 +37,18 @@ export function rawEntryName(slot) {
 }
 
 /**
+ * A backup's file name. Exported so a backup from the pedal can suggest it in the save dialog before it reads
+ * (0.15.0: the dialog must open within the click); pass the same `now` to buildBackup.
+ */
+export function backupFileName(slots, included, { kind, readNumber, now, demo }) {
+  const all = slots.length === TOTAL_SLOTS && slots.every((s, i) => s === i);
+  kind ??= all && included.length === TOTAL_SLOTS ? "pedal" : "selection";
+  const range = all ? "all" : included.length
+    ? `${slotToLabel(included[0])}-${slotToLabel(included[included.length - 1])}` : "empty";
+  return `${demo ? "gp200-librarian-DEMO" : "gp200-librarian"}_${kind}_${range}_read${readNumber}_${stamp(now)}.zip`;
+}
+
+/**
  * Build a backup zip of `slots` from a snapshot.
  * @param {import("./library.js").Snapshot} snapshot
  * @param {number[]} slots in slot order
@@ -69,18 +81,20 @@ export function buildBackup(snapshot, slots, {
     manifestSlots.push({
       slot, label: slotToLabel(slot), name: extractNameField(dump), prst: fileName, raw: rawEntryName(slot),
       rawLength: dump.length, irNam: irNamDependencies(dump).map((d) => d.text),
+      // 0.15.0: set only on a backup made by the accurate capture (accurate-capture.js).
+      ...(snapshot.capture ? { accurate: snapshot.accurate?.has(slot) === true } : {}),
     });
   }
   const all = slots.length === TOTAL_SLOTS && slots.every((s, i) => s === i);
   const kind = kindOverride ?? (all && missing.length === 0 ? "pedal" : "selection");
   const observed = snapshot.state ?? null;
-  const range = all ? "all" : included.length
-    ? `${slotToLabel(included[0])}-${slotToLabel(included[included.length - 1])}` : "empty";
   const manifest = {
     format: BACKUP_FORMAT,
     kind,
     // Set when the patches were taken from another backup file (Backup Browser), not from the pedal.
     ...(source ? { source } : {}),
+    // 0.15.0: how the control assignments were read (accurate-capture.js); absent on a plain read.
+    ...(snapshot.capture ? { capture: snapshot.capture } : {}),
     app: `${APP_NAME} ${APP_VERSION}`,
     createdAt: now.toISOString(),
     demo,
@@ -111,9 +125,8 @@ export function buildBackup(snapshot, slots, {
     ...entries, ...raws, ...extraEntries,
     { name: "manifest.json", data: new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n") },
   ];
-  const prefix = demo ? "gp200-librarian-DEMO" : "gp200-librarian";
   return {
-    fileName: `${prefix}_${kind}_${range}_read${snapshot.readNumber}_${stamp(now)}.zip`,
+    fileName: backupFileName(slots, included, { kind, readNumber: snapshot.readNumber, now, demo }),
     kind,
     bytes: createZip(zipEntries, now),
     included,

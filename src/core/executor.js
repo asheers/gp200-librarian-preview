@@ -43,7 +43,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import { beforeImageVerified } from "./before-image-gate.js";
-import { sameOrClamped } from "./capture.js";
+import { CaptureError, echoed, isActive, sameOrClamped } from "./capture.js";
+import { trustedReads } from "./accurate-capture.js";
 import { readBackAndVerify } from "./copy.js";
 import { WriteRefused } from "./device.js";
 import { RECORD_VERSION, writeClearance } from "./operations.js";
@@ -160,7 +161,10 @@ export async function executePlan(device, plan, opts) {
   }
 }
 
-async function runPlan(device, plan, { confirmation, beforeImage, journal, log, confirmReads = 2, onProgress = () => {}, signal = null, operation, wakeLock }) {
+/** How long a preset change may take to be echoed before a trusted read gives up (as the captures). */
+const ECHO_WAIT_MS = 1000;
+
+async function runPlan(device, plan, { confirmation, beforeImage, journal, log, confirmReads = 2, onProgress = () => {}, signal = null, operation, ownership, wakeLock }) {
   try {
     checkOrdering(plan);
   } catch (e) {
@@ -201,7 +205,7 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
   } catch (e) {
     throw new ExecError("journal-failed", `could not save the operation record (${e.message}); nothing was written.`);
   }
-  log.info(`${title}: operation record ${recordId} saved with ${plan.inputs.length} before-image(s); ${steps.length} step(s)`);
+  log.info(`${title}: operation record ${recordId} saved with ${plan.inputs.length} before-image(s); ${steps.length} step(s)`, { keep: true });
 
   let journalOk = true;
   const record = async (patch) => {
@@ -225,7 +229,7 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
         : status === "nothing-written" ? `Nothing was written: ${stopReason.message}`
           : `Not finished: ${verified} of ${steps.length} slot${steps.length === 1 ? "" : "s"} changed`;
     await record({ state: status, stopReason, endState, finishedAt: new Date().toISOString() });
-    if (ok) log.info(`${title}: COMPLETE, every step verified and the end-state check passed`);
+    if (ok) log.info(`${title}: COMPLETE, every step verified and the end-state check passed`, { keep: true });
     else log.error(`${title}: ${summary}. ${stopReason ? `Stopped: ${stopReason.message}` : ""} ` +
       steps.map((s) => `${s.label} ${s.state}`).join(", "));
     return {
@@ -239,17 +243,29 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
   const stop = (code, message) => ({ code, message });
 
   // ---- re-check every input against what the user confirmed ----
+  // 0.15.0 stage 2 (D2/D8): trusted reads, each index read with a same-model patch active (a remapped index read
+  // while another patch was active stopped valid operations). The comparison rule is unchanged.
+  // 0.15.0 stage 3 (R3): a restore compares accurate reads with accurate reads, so no index tolerance at all.
+  const same = plan.kind === "restore" ? (a, b) => classifyDumpDiff(a, b).contentIdentical : sameOrClamped;
+  // A restore's skipped slots (plan.js checkOnly): never written, but re-checked here and compared at the end.
+  const checkOnly = plan.kind === "restore" ? plan.checkOnly ?? [] : [];
   onProgress({ phase: "recheck" });
+  let trusted;
+  try {
+    trusted = await trustedReads(device, [...plan.inputs.map((i) => i.slot), ...checkOnly.map((c) => c.slot)], { ownership, log, operationHeld: true, what: "Re-check before writing" });
+  } catch (e) {
+    return finish(stop("recheck-failed", `the slots could not be re-read before writing (${e.message})`));
+  }
   for (const inp of plan.inputs) {
-    let now;
-    try {
-      now = await readFull(device, inp.slot);
-    } catch (e) {
-      return finish(stop("recheck-failed", `${inp.label} could not be re-read before writing (${e.message})`));
-    }
+    const now = trusted.get(inp.slot);
     const c = classifyDumpDiff(inp.dumpAtConfirm, now);
-    if (!sameOrClamped(inp.dumpAtConfirm, now)) {
+    if (!same(inp.dumpAtConfirm, now)) {
       return finish(stop("input-changed", `${inp.label} changed since you confirmed (${c.content.length} patch-content byte(s) differ)`));
+    }
+  }
+  for (const c of checkOnly) {
+    if (!same(c.expected, trusted.get(c.slot))) {
+      return finish(stop("input-changed", `${c.label} changed since the preview (it was to be skipped as identical to the backup); nothing was written`));
     }
   }
 
@@ -287,36 +303,56 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
         break;
       }
       onProgress({ phase: "step", step: s.index });
-      let current;
+      // The pre-step check runs inside the write, before the park (0.15.0 stage 2): the slot is selected (its echo
+      // proves it), read while it is itself active, compared, and the step marked in flight. A non-null answer stops
+      // the step before anything is uploaded.
+      const preStep = async () => {
+        if (!isActive(device, s.slot)) {
+          await device.selectSlot(s.slot);
+          if (!(await echoed(device, s.slot, ECHO_WAIT_MS))) {
+            return stop("read-failed", `the pedal did not confirm the change to ${s.label} before step ${s.index + 1}; is the pedal connected?`);
+          }
+        }
+        let current;
+        try {
+          current = await readFull(device, s.slot);
+        } catch (e) {
+          return stop("read-failed", `${s.label} could not be read before step ${s.index + 1} (${e.message}); is the pedal connected?`);
+        }
+        if (device.externalPresetChanges !== externalAtStart || !isActive(device, s.slot)) {
+          return stop("pedal-activity", `the pedal changed patch while ${s.label} was being read (a footswitch?); stopped before ` +
+            `step ${s.index + 1} of ${steps.length}`);
+        }
+        const pre = classifyDumpDiff(st.expectBefore, current);
+        if (!same(st.expectBefore, current)) {
+          return stop("unexpected-state", `${s.label} does not hold what the plan expects before step ${s.index + 1} ` +
+            `(${pre.content.length} patch-content byte(s) differ)`);
+        }
+        s.state = "in-flight";
+        await record({ state: `step ${s.index + 1} in flight` });
+        if (!journalOk) {
+          s.state = "not-started";
+          return stop("journal-failed", "the operation record could not be updated");
+        }
+        if (!operation.held) { // lost before this step was written (checked right before the upload): nothing of it was sent
+          s.state = "not-started";
+          return stop("ownership-lost", `this tab lost control of the pedal; stopped before writing step ${s.index + 1}`);
+        }
+        return null;
+      };
       try {
-        current = await readFull(device, s.slot);
-      } catch (e) {
-        stopped = stop("read-failed", `${s.label} could not be read before step ${s.index + 1} (${e.message}); is the pedal connected?`);
-        break;
-      }
-      const pre = classifyDumpDiff(st.expectBefore, current);
-      if (!sameOrClamped(st.expectBefore, current)) {
-        stopped = stop("unexpected-state", `${s.label} does not hold what the plan expects before step ${s.index + 1} ` +
-          `(${pre.content.length} patch-content byte(s) differ)`);
-        break;
-      }
-      s.state = "in-flight";
-      await record({ state: `step ${s.index + 1} in flight` });
-      if (!journalOk) {
-        s.state = "not-started";
-        stopped = stop("journal-failed", "the operation record could not be updated");
-        break;
-      }
-      if (!operation.held) { // lost before this step was written (checked right before the upload): nothing of it was sent
-        s.state = "not-started";
-        stopped = stop("ownership-lost", `this tab lost control of the pedal; stopped before writing step ${s.index + 1}`);
-        break;
-      }
-      try {
-        await device.writeImage(s.slot, st.image, { permit });
+        const w = await device.writeImage(s.slot, st.image, { permit, before: preStep });
+        if (w?.stopped) {
+          stopped = w.stopped;
+          break;
+        }
       } catch (e) {
         s.error = e.message;
-        if (e instanceof WriteGuardViolation || e instanceof WriteRefused) {
+        if (s.state !== "in-flight") { // failed in the pre-step check: nothing of this step was uploaded
+          s.state = e instanceof WriteGuardViolation || e instanceof WriteRefused ? "refused" : "not-started";
+          stopped = stop(s.state === "refused" ? "refused" : "read-failed",
+            `${s.label} could not be checked before step ${s.index + 1} (${e.message}); nothing of it was sent`);
+        } else if (e instanceof WriteGuardViolation || e instanceof WriteRefused) {
           s.state = "refused";
           stopped = stop("refused", `step ${s.index + 1} (${s.label}) was refused before the upload was sent: ${e.message}`);
         } else {
@@ -330,7 +366,8 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
       s.consistency = v.consistency;
       s.state = v.ok ? "verified" : "failed";
       await record({ state: `step ${s.index + 1} ${s.state}` });
-      log.info(`Step ${s.index + 1} of ${steps.length} (${s.why}): ${v.ok ? "VERIFIED" : `NOT VERIFIED (${v.consistency})`}`);
+      // Kept in the log's protected tier: a long restore's debug traffic must not push the per-step verdicts out.
+      log.info(`Step ${s.index + 1} of ${steps.length} (${s.why}): ${v.ok ? "VERIFIED" : `NOT VERIFIED (${v.consistency})`}`, { keep: true });
       if (!v.ok) {
         stopped = stop("not-verified", `${s.label} did not verify after step ${s.index + 1}`);
         break;
@@ -344,22 +381,29 @@ async function runPlan(device, plan, { confirmation, beforeImage, journal, log, 
 
   if (!journalOk) return finish(stop("journal-failed", "the operation record could not be updated"));
 
-  // ---- end-state check ----
+  // ---- end-state check (0.15.0 stage 2: trusted reads, as the re-check) ----
   onProgress({ phase: "end-state" });
   const endState = { problems: [] };
+  let final;
+  try {
+    final = await trustedReads(device, [...plan.inputs.map((i) => i.slot), ...checkOnly.map((c) => c.slot)], { ownership, log, operationHeld: true, what: "End-state check" });
+  } catch (e) {
+    endState.problems.push(`the slots could not be re-read: ${e instanceof CaptureError ? e.message : e?.message ?? e}`);
+    return finish(null, endState);
+  }
   for (const inp of plan.inputs) {
     const step = plan.steps.find((x) => x.slot === inp.slot);
-    try {
-      const expected = step ? step.expected : inp.dumpAtConfirm;
-      const now = await readFull(device, inp.slot);
-      if (!sameOrClamped(expected, now)) {
-        const c = classifyDumpDiff(expected, now);
-        endState.problems.push(`${inp.label} ${step ? "no longer verifies" : "CHANGED although the plan did not write it"} ` +
-          `(${c.content.length} byte(s))`);
-      }
-    } catch (e) {
-      endState.problems.push(`${inp.label} could not be re-read: ${e.message}`);
+    const expected = step ? step.expected : inp.dumpAtConfirm;
+    const now = final.get(inp.slot);
+    if (!same(expected, now)) {
+      const c = classifyDumpDiff(expected, now);
+      endState.problems.push(`${inp.label} ${step ? "no longer verifies" : "CHANGED although the plan did not write it"} ` +
+        `(${c.content.length} byte(s))`);
     }
   }
+  for (const c of checkOnly) {
+    if (!same(c.expected, final.get(c.slot))) endState.problems.push(`${c.label} (skipped, not written) no longer matches the backup`);
+  }
+  if (checkOnly.length && !endState.problems.length) log.info(`End-state check: ${checkOnly.length} skipped slot(s) still identical to the backup`, { keep: true });
   return finish(null, endState);
 }

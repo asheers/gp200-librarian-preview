@@ -151,7 +151,8 @@ export function buildUndoPlan(record, check, { zone = WRITABLE_SLOTS, now = () =
   const unusedAt = (s) => classifyDefault(readOf(s), s).unused;
   // Rename and block apply change its own slot's content key (the name and blocks are part of it); undoing it is not a
   // loss, just the same patch under its old name or settings again (plan.js buildPlan has the same bypass).
-  const survival = SAME_PATCH_KINDS.includes(record.op) ? { replaced: [], held: [] } : trackPatches(chosen, inputSlots, unusedAt, readOf);
+  // 0.15.0: undoing a restore loses nothing either: every patch it wrote is still in the backup it was restored from.
+  const survival = SAME_PATCH_KINDS.includes(record.op) || record.op === "restore" ? { replaced: [], held: [] } : trackPatches(chosen, inputSlots, unusedAt, readOf);
   const written = new Set(chosen.map((s) => s.slot));
   const action = record.action ?? record.title ?? "this operation";
   const plan = {

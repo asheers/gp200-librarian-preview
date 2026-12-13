@@ -55,7 +55,7 @@ import { EXPECTED_DUMP_LEN } from "./sysex.js";
 import { classifyDumpDiff } from "./volatile.js";
 import { WRITABLE_SLOTS } from "./write-guard.js";
 
-export const PLAN_KINDS = Object.freeze(["copy", "move", "swap", "bank-copy", "bank-move", "bank-swap", "rename", "clear", "block-apply"]);
+export const PLAN_KINDS = Object.freeze(["copy", "move", "swap", "bank-copy", "bank-move", "bank-swap", "rename", "clear", "block-apply", "restore"]);
 /**
  * Kinds that change a patch in its own slot and keep it the same patch (Rename; Phase 4's block apply).
  * Its content key changes by design, but nothing is lost, so the by-content survival tracking
@@ -189,6 +189,22 @@ function targetsFor(op, info) {
       targets.push({ slot, clear: true });
       return { targets, sources: [slot], dests: [slot] };
     }
+    case "restore": {
+      // 0.15.0 stage 3: each slot gets the backup's exact bytes for that same slot (native restore, in place).
+      const slots = asSlotList(op.slots, "restore");
+      const b = op.backup;
+      if (b?.accurate !== true) {
+        throw new PlanError("not-accurate", "Only an accurate backup (made by this version from the pedal) can be restored: an older " +
+          "backup may hold wrong control assignments. Nothing was written.");
+      }
+      for (const s of slots) {
+        const d = b.dumps instanceof Map ? b.dumps.get(s) : b.dumps?.[s];
+        if (!(d instanceof Uint8Array) || d.length !== EXPECTED_DUMP_LEN) throw new PlanError("not-in-backup", `${label(s)} is not in this backup (as an exact copy).`);
+        if (slotFieldMismatches(d, s).length) throw new PlanError("slot-fields", `the backup's copy of ${label(s)} does not carry its own slot number; it cannot be restored.`);
+        targets.push({ slot: s, restore: d });
+      }
+      return { targets, sources: slots, dests: slots };
+    }
     case "bank-copy":
     case "bank-move":
     case "bank-swap": {
@@ -314,19 +330,21 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
     const content = t.clear ? canonicalDefault(t.slot)
       : t.renameTo !== undefined ? withName(before, encodeName(t.renameTo))
         : t.applyBlocks ? withBlocks(before, t.applyBlocks)
-          : info(t.from).dump;
-    const inPlace = t.clear || t.renameTo !== undefined || !!t.applyBlocks;
+            : t.restore ? t.restore
+              : info(t.from).dump;
+    const inPlace = t.clear || t.renameTo !== undefined || !!t.applyBlocks || !!t.restore;
     const expected = expectedAfterWrite(content, t.slot, before);
     return {
       slot: t.slot,
       from: inPlace ? null : t.from,
-      transform: t.clear ? "default" : t.renameTo !== undefined ? "rename" : t.applyBlocks ? "blocks" : "identity",
+      transform: t.clear ? "default" : t.renameTo !== undefined ? "rename" : t.applyBlocks ? "blocks" : t.restore ? "restore" : "identity",
       content, image: buildWriteImage(content, t.slot), expected, expectBefore: before,
       noop: classifyDumpDiff(before, expected).contentIdentical,
       why: t.clear ? (kind === "clear" ? `clear ${label(t.slot)}` : `clear ${label(t.slot)} (moved away)`)
         : t.renameTo !== undefined ? `rename ${label(t.slot)} to ${quoted(t.renameTo)}`
           : t.applyBlocks ? `apply template ${quoted(op.template.name ?? "")} to ${label(t.slot)} (${t.applyBlocks.map((b) => roleOf(b.block)).join(" + ")})`
-            : `${label(t.from)} → ${label(t.slot)}`,
+            : t.restore ? `restore ${label(t.slot)} from the backup`
+              : `${label(t.from)} → ${label(t.slot)}`,
     };
   });
   const dropped = steps.filter((s) => s.noop).map((s) => s.slot);
@@ -334,6 +352,10 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
   for (const s of steps) delete s.noop;
   if (!steps.length && kind === "block-apply") {
     throw new PlanError("nothing-to-do", `${label(op.slot)} already has exactly these settings, so there is nothing to change`);
+  }
+  if (!steps.length && kind === "restore") {
+    throw new PlanError("nothing-to-do", `${dropped.length === 1 ? `${label(dropped[0])} on the pedal is` : `All ${dropped.length} patches on the pedal are`} ` +
+      "already identical to the backup, so there is nothing to restore. Nothing was written.", { identical: dropped.length });
   }
   if (!steps.length) {
     throw new PlanError("nothing-to-do", "every slot already holds what this operation would write; nothing to write " +
@@ -363,8 +385,20 @@ export function buildPlan(op, dumps, { zone = WRITABLE_SLOTS, moveClearAllowed =
     permitSlots: ordered.map((s) => s.slot),
     replaced: survival.replaced,
     held: survival.held,
-    estimateSeconds: ordered.length * SECONDS_PER_WRITE,
+    estimateSeconds: kind === "restore"
+      ? restoreEstimateSeconds(new Set([...sources, ...(op.checkOnly ?? []).map((c) => c.slot)]).size, ordered.length)
+      : ordered.length * SECONDS_PER_WRITE,
   };
+  if (kind === "restore") {
+    plan.restore = { fileName: op.backup.fileName ?? null, createdAt: op.backup.createdAt ?? null, scope: op.scope ?? restoreScope(sources) };
+    // What is confirmed and run: the slots to write are the operation (its automatic backup, Undo and recovery); the
+    // skipped slots of the requested scope are checked only (`checkOnly`): re-checked after the confirmation and before
+    // the first write, and compared again at the end, each against its exact read for the preview. A skipped slot that
+    // changed stops the restore; it is never added to the writes. The scope keeps the user's words ("all 256 slots").
+    plan.checkOnly = (op.checkOnly ?? []).map((c) => ({ slot: c.slot, label: label(c.slot), expected: c.expected }));
+    plan.writeOp = { ...op, slots: ordered.map((s) => s.slot).sort((a, b) => a - b), scope: plan.restore.scope,
+      checkOnly: [...plan.checkOnly, ...dropped.map((s) => ({ slot: s, expected: info(s).dump }))] };
+  }
   if (kind === "block-apply") plan.template = blockApplyFacts(op, info(op.slot).dump);
   checkOrdering(plan);
   if (log) {
@@ -484,8 +518,39 @@ export function simulatePlan(plan, upTo = plan.steps.length) {
   return out;
 }
 
-const VERB = { copy: "Copy", move: "Move", swap: "Swap", "bank-copy": "Copy", "bank-move": "Move", "bank-swap": "Swap", rename: "Rename", clear: "Clear", "block-apply": "Apply" };
-const PAST = { copy: "Copied", move: "Moved", swap: "Swapped", "bank-copy": "Copied", "bank-move": "Moved", "bank-swap": "Swapped", rename: "Renamed", clear: "Cleared", "block-apply": "Applied" };
+const VERB = { copy: "Copy", move: "Move", swap: "Swap", "bank-copy": "Copy", "bank-move": "Move", "bank-swap": "Swap", rename: "Rename", clear: "Clear", "block-apply": "Apply", restore: "Restore" };
+/**
+ * 0.15.0 stage 3 (R4), from hardware (H-0.15.0 S2-S5, firmware 1.8.2): one exact read of the restore's whole scope, done
+ * three times (after the confirmation, the re-check before the first write, the end-state check): 0.6 s for one slot,
+ * 1.0 s for a bank, 13.9-14.3 s for all 256. Each write about 2.3 s, its pre-step read included (SECONDS_PER_WRITE).
+ * Measured from the confirmation: one patch 5.5 s, bank 62 (2 writes) 9.5 s, all 256 with 3 writes 51.1-52.3 s.
+ */
+export const restoreReadSeconds = (scope) => Math.min(15, 1 + scope / 18);
+/** A restore checking `scope` slots and writing `writes` of them: three reads of the scope, the automatic backup, the writes. */
+export const restoreEstimateSeconds = (scope, writes) => 3 * restoreReadSeconds(scope) + 1 + SECONDS_PER_WRITE * writes;
+/**
+ * Time left during a restore, by phase: "capture" (all of it), "recheck" (two reads of the scope and the writes), "step"
+ * (`done` of `writes` written: the measured pace for the rest, then the end-state check) and "end-state" (one read).
+ */
+export function restoreTimeLeft({ scope, writes, phase, done = 0, stepsMs = 0 }) {
+  const read = restoreReadSeconds(scope);
+  if (phase === "capture") return restoreEstimateSeconds(scope, writes);
+  if (phase === "recheck") return 2 * read + SECONDS_PER_WRITE * writes;
+  if (phase === "end-state") return read;
+  const pace = done ? stepsMs / 1000 / done : SECONDS_PER_WRITE;
+  return Math.max(0, (writes - done) * pace) + read;
+}
+
+/** What a restore covers, in words: "36-A", "bank 36", "all 256 slots", "12 patches". */
+export function restoreScope(slots) {
+  if (slots.length === TOTAL_SLOTS) return "all 256 slots";
+  if (slots.length === 1) return label(slots[0]);
+  const b = bankOfSlot(slots[0]);
+  if (slots.length === 4 && bankSlots(b).every((s, i) => slots[i] === s)) return `bank ${b}`;
+  return `${slots.length} patches`;
+}
+
+const PAST = { copy: "Copied", move: "Moved", swap: "Swapped", "bank-copy": "Copied", "bank-move": "Moved", "bank-swap": "Swapped", rename: "Renamed", clear: "Cleared", "block-apply": "Applied", restore: "Restored" };
 const ARROW = (kind) => (kind.endsWith("swap") ? "⇄" : "→");
 const bankOfSlot = (s) => Math.floor(s / 4) + 1;
 
@@ -494,6 +559,7 @@ export function historyTitle(plan) {
   if (plan.titles?.history) return plan.titles.history; // a recovery plan names itself (recovery.js)
   if (plan.kind === "rename") return `${PAST.rename} ${label(plan.dests[0])} to ${quoted(plan.steps[0].name)}`;
   if (plan.kind === "clear") return `${PAST.clear} ${label(plan.dests[0])}`;
+  if (plan.kind === "restore") return `${PAST.restore} ${plan.restore.scope} from a backup`;
   if (plan.kind === "block-apply") return `${PAST["block-apply"]} template ${quoted(plan.template.name)} to ${label(plan.dests[0])}`;
   if (plan.kind.startsWith("bank-")) {
     return `${PAST[plan.kind]} bank ${bankOfSlot(plan.sources[0])} ${ARROW(plan.kind)} bank ${bankOfSlot(plan.dests[0])}`;
@@ -506,6 +572,7 @@ export function actionTitle(plan) {
   if (plan.titles?.action) return plan.titles.action;
   if (plan.kind === "rename") return `${VERB.rename} ${label(plan.dests[0])} to ${quoted(plan.steps[0].name)}`;
   if (plan.kind === "clear") return `${VERB.clear} ${label(plan.dests[0])}`;
+  if (plan.kind === "restore") return `${VERB.restore} ${plan.restore.scope} from a backup`;
   if (plan.kind === "block-apply") return `${VERB["block-apply"]} template ${quoted(plan.template.name)} to ${label(plan.dests[0])}`;
   if (plan.kind.startsWith("bank-")) {
     return `${VERB[plan.kind]} bank ${bankOfSlot(plan.sources[0])} ${ARROW(plan.kind)} bank ${bankOfSlot(plan.dests[0])}`;
@@ -520,6 +587,7 @@ export function actionTitle(plan) {
  */
 export function previewPlan(plan) {
   if (plan.preview) return plan.preview; // a recovery plan carries its own preview (recovery.js buildRecoveryPlan)
+  if (plan.kind === "restore") return previewRestore(plan);
   const inp = new Map(plan.inputs.map((i) => [i.slot, i]));
   const gone = plan.kind === "clear" ? "cleared" : "replaced";
   const writtenBy = new Map(plan.steps.map((s) => [s.slot, s]));
@@ -617,6 +685,53 @@ export function previewPlan(plan) {
     swapInstead: lost.length > 0 && (plan.kind === "copy" || plan.kind === "move") && plan.sources.length === 1,
     confirmLabel: VERB[plan.kind],
   };
+}
+
+/**
+ * 0.15.0 stage 3: the restore's preview. "Now" is the accurate read of the pedal, "After" the backup's patch. Identical
+ * slots are listed as skipped; R1: a slot unused in the backup that holds a patch now names that patch as cleared.
+ */
+function previewRestore(plan) {
+  const inp = new Map(plan.inputs.map((i) => [i.slot, i]));
+  const writtenBy = new Map(plan.steps.map((s) => [s.slot, s]));
+  const rows = plan.sources.map((slot) => {
+    const i = inp.get(slot);
+    const st = writtenBy.get(slot);
+    const now = i.unused ? "(empty)" : i.name;
+    if (!st) return { slot, label: label(slot), now, after: now, origin: null, changes: false, note: "identical, skipped" };
+    const emptyAfter = classifyDefault(st.content, slot).unused;
+    const after = emptyAfter ? "(empty)" : st.name;
+    const note = !plan.replaced.includes(slot) ? ""
+      : emptyAfter ? `${quoted(i.name)} will be cleared (unused in this backup)` : `${quoted(i.name)} will be replaced`;
+    return { slot, label: label(slot), now, after, origin: null, changes: true, note };
+  });
+  const n = plan.steps.length;
+  const skipped = plan.dropped.length;
+  const one = plan.sources.length === 1;
+  const headline = one ? `Restore ${label(plan.sources[0])}${rows[0].after === "(empty)" ? "" : ` ${quoted(rows[0].after)}`} from the backup?`
+    : `Restore ${n} patch${n === 1 ? "" : "es"} from the backup (${plan.restore.scope})?`;
+  const lost = plan.replaced.map((s) => {
+    const r = rows.find((x) => x.slot === s);
+    return `${label(s)} ${quoted(inp.get(s).name)}${r.after === "(empty)" ? " (cleared)" : ""}`;
+  });
+  const tickBox = !lost.length ? null : lost.length === 1 ? `I understand ${lost[0]} will be overwritten.`
+    : lost.length <= 8 ? `I understand that ${lost.length} patches on the pedal will be overwritten: ${lost.join(", ")}.`
+      : `I understand that ${lost.length} patches on the pedal will be overwritten, each named in the list above.`;
+  const mins = Math.max(1, Math.round(plan.estimateSeconds / 60));
+  const notes = [
+    `${n} to restore${skipped ? `, ${skipped} already identical (skipped)` : ""}. Each restored patch is the exact copy from the backup, ` +
+      "control assignments included, and is read back and checked.",
+    plan.estimateSeconds < 90 ? `About ${Math.round(plan.estimateSeconds)} seconds.` : `About ${mins} minutes. Keep this window open and the pedal connected.`,
+    SAFEGUARD_LINE,
+    OTHER_EDITORS_LINE,
+    switchLine(plan.steps[plan.steps.length - 1].label),
+  ];
+  const details = [
+    `${n} write${n === 1 ? "" : "s"}, about ${Math.round(plan.estimateSeconds)} s.`,
+    ...plan.steps.map((s) => `Step ${s.index + 1}: ${s.why}`),
+    ...(skipped ? [`Skipped (identical to the backup): ${plan.dropped.map(label).join(", ")}.`] : []),
+  ];
+  return { headline, rows, tickBox, notes, details, swapInstead: false, confirmLabel: "Restore" };
 }
 
 /** The block apply's own preview lines, in plain words: what changes in each effect, and what stays as it is. */

@@ -259,7 +259,7 @@ export class GP200 {
    * @param {{permit?: {slots: readonly number[], end: () => void}}} [o]
    * @returns {Promise<{uploadMs: number, totalMs: number}>}
    */
-  async writeImage(slot, image, { permit } = {}) {
+  async writeImage(slot, image, { permit, before = null } = {}) {
     if (!this.editorMode) throw new WriteRefused("write attempted before \"enter editor mode\" was sent; nothing was sent");
     const label = slotToDisplayLabel(slot);
     // The image must be addressed to `slot` (both inner-header bytes) before anything is sent.
@@ -270,6 +270,13 @@ export class GP200 {
     let uploaded = false;
     try {
       const t0 = performance.now();
+      // 0.15.0 stage 2: the caller's pre-step check, inside this write and before the park (the guard allows one
+      // preset change to `slot` itself here). A non-null answer stops the write with nothing uploaded; ending the
+      // write part-way revokes the permit, so the operation stops.
+      if (before) {
+        const stop = await before();
+        if (stop) return { stopped: stop };
+      }
       await this.selectSlot(slot ^ 1); // park
       const chunks = buildUploadChunks(image);
       this.log.info(`Uploading to ${label}: ${chunks.length} chunks, ${this.timing.chunkGapMs} ms apart`);

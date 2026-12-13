@@ -39,6 +39,8 @@ export function realPedalSourcesOk(id, sources) {
  * or {kind: "clear", slot} (0.11.0); or {kind: "block-apply", slot, template} (Phase 4).
  */
 export function realPedalAllows(op) {
+  // 0.15.0 stage 3: a native restore, each slot from the backup's copy of that slot; one patch up to all 256.
+  if (op?.kind === "restore") return Array.isArray(op.slots) && op.slots.length >= 1 && op.slots.length <= 256 && new Set(op.slots).size === op.slots.length && op.slots.every(slotOk);
   if (op?.kind === "rename" || op?.kind === "clear" || op?.kind === "block-apply") return slotOk(op.slot);
   if (["bank-copy", "bank-move", "bank-swap"].includes(op?.kind)) return bankOk(op.fromBank) && bankOk(op.toBank) && op.fromBank !== op.toBank;
   if (op?.kind === "swap") return Array.isArray(op.a) && op.a.length === 1 && slotOk(op.a[0]) && slotOk(op.b) && op.a[0] !== op.b;
@@ -58,7 +60,7 @@ export function realPedalAllows(op) {
  */
 export function realPedalUndoable(record) {
   const steps = Array.isArray(record?.steps) ? record.steps : [];
-  const most = { copy: MAX_SELECTED_PATCHES, move: 2 * MAX_SELECTED_PATCHES, swap: 2, rename: 1, clear: 1, "block-apply": 1, "bank-copy": 4, "bank-move": 8, "bank-swap": 8 }[record?.op];
+  const most = { copy: MAX_SELECTED_PATCHES, move: 2 * MAX_SELECTED_PATCHES, swap: 2, rename: 1, clear: 1, "block-apply": 1, "bank-copy": 4, "bank-move": 8, "bank-swap": 8, restore: 256 }[record?.op];
   return !!record && record.kind === "operation" && record.state === "complete" && !!most &&
     record.recoveryOf == null && record.undoOf == null && steps.length >= 1 && steps.length <= most &&
     steps.every((s) => slotOk(s?.slot));

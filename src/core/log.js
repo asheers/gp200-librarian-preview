@@ -33,8 +33,10 @@ export const LOG_LIMITS = Object.freeze({
   MAIN_BYTES: 4 * 1024 * 1024,
   MAIN_ENTRIES: 40_000,
   PROTECTED_SEGMENT: 100,
-  PROTECTED_BYTES: 1024 * 1024,
-  PROTECTED_ENTRIES: 5000,
+  // 0.15.0 stage 3: a 256-slot restore alone keeps about 3,500 protected entries (1.1 MB): every upload's audit and
+  // every step's verdict must survive it, with a backup and an Undo in the same session.
+  PROTECTED_BYTES: 6 * 1024 * 1024,
+  PROTECTED_ENTRIES: 20_000,
   PROTECTED_HEAD: 200,
   SCREEN_LINES: 200,
   SCREEN_LINE_CHARS: 160,
